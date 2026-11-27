@@ -5,14 +5,20 @@ import { RequiredHeadersMiddleware, AppExistsMiddleware, AuthMiddleware } from '
 import { NexxusApiModelParams } from '../ModelParams';
 import { NexxusApiAcl } from '../Acl';
 import { NexxusApiRateLimit } from '../RateLimit';
+import { NexxusApiRequestOrigin } from '../RequestOrigin';
+import { NexxusApiBatch } from '../Batch';
 import {
   NexxusAppModel,
   NexxusJsonPatch,
   type INexxusAppModel,
+  type NexxusAclAction,
+  type NexxusApplication,
+  type NexxusJsonPatchConstructor,
+  type NexxusJsonPatchMetadata,
+  type NexxusJsonPatchOperation,
   InvalidJsonPatchException,
   InvalidSchemaDataException,
   NEXXUS_RESERVED_FIELD_NAMES,
-  NexxusJsonPatchInternal,
   NexxusFilterQueryType
 } from '@mayhem93/nexxus-core-lib';
 
@@ -42,32 +48,43 @@ interface GetModelRequest extends NexxusApiRequest {
   }
 }
 
+/** The records to create, of any of the application's models. */
 interface CreateAppModelRequest extends NexxusApiRequest {
-  body: INexxusAppModel;
+  body: {
+    items: Array<INexxusAppModel>;
+  };
 }
 
-type UpdateAppModelBody = {
+/** A record to update, and the patches to apply to it, in order. */
+type UpdateAppModelItem = {
+  id: string;
   type: string;
-  patch: Omit<NexxusJsonPatchInternal, 'metadata'>;
-}
+  patches: Array<NexxusJsonPatchOperation>;
+};
 
 interface UpdateAppModelRequest extends NexxusApiRequest {
-  body: UpdateAppModelBody;
-  params: {
-    id: string;
-  }
+  body: {
+    items: Array<UpdateAppModelItem>;
+  };
 }
 
-type DeleteAppModelBody = {
+/** A record to delete. */
+type DeleteAppModelItem = {
+  id: string;
   type: string;
-}
+};
 
 interface DeleteAppModelRequest extends NexxusApiRequest {
-  body: DeleteAppModelBody;
-  params: {
-    id: string;
-  }
+  body: {
+    items: Array<DeleteAppModelItem>;
+  };
 }
+
+/** A stored record an update or a delete names. */
+type AppModelTarget = {
+  id: string;
+  type: string;
+};
 
 type CountModelRequestBody = {
   type: string;
@@ -93,17 +110,17 @@ export default class ModelRoute extends NexxusApiBaseRoute {
       NexxusApiRateLimit.limiter('POST /model'),
       this.createModel.bind(this) as RequestHandler
     );
+    this.router.put('/',
+      NexxusApiRateLimit.limiter('PUT /model'),
+      this.updateModel.bind(this) as RequestHandler<any, any, UpdateAppModelRequest['body']>
+    );
+    this.router.delete('/',
+      NexxusApiRateLimit.limiter('DELETE /model'),
+      this.deleteModel.bind(this) as RequestHandler<any, any, DeleteAppModelRequest['body']>
+    );
     this.router.get('/:id',
       NexxusApiRateLimit.limiter('GET /model/{id}'),
       this.getModel.bind(this) as RequestHandler<GetModelRequest['params'], any, any, GetModelRequest['query']>
-    );
-    this.router.put('/:id',
-      NexxusApiRateLimit.limiter('PUT /model/{id}'),
-      this.updateModel.bind(this) as RequestHandler<UpdateAppModelRequest['params'], any, UpdateAppModelRequest['body']>
-    );
-    this.router.delete('/:id',
-      NexxusApiRateLimit.limiter('DELETE /model/{id}'),
-      this.deleteModel.bind(this) as RequestHandler<DeleteAppModelRequest['params']>
     );
     this.router.post('/count',
       NexxusApiRateLimit.limiter('POST /model/count'),
@@ -164,21 +181,17 @@ export default class ModelRoute extends NexxusApiBaseRoute {
   private async getModel(req: GetModelRequest, res: NexxusApiResponse): Promise<void> {
     const appId = req.headers['nxx-app-id'] as string;
     const app = NexxusApi.getStoredApp(appId)!;
-    const appSchema = app.getSchema();
 
     if (!req.query.type) {
       throw new InvalidParametersException('Query parameter "type" is required');
     }
 
-    if (!appSchema[req.query.type]) {
-      throw new ModelNotFoundException(`Model "${req.query.type}" not found in schema for the application "${appId}"`);
-    }
-
-    const aclConstraint = NexxusApiAcl.authorize(app, req, 'get', req.query.type);
+    const type = ModelRoute.modelType(app, appId, req.query.type);
+    const aclConstraint = NexxusApiAcl.authorize(app, req, 'get', type);
 
     const item = (await NexxusApi.database.getItems({
       ids: [ req.params.id ],
-      type: req.query.type,
+      type,
       appId: appId
     })).get(req.params.id);
 
@@ -186,149 +199,125 @@ export default class ModelRoute extends NexxusApiBaseRoute {
       throw new ModelNotFoundException(`Model instance with ID "${req.params.id}" not found`);
     }
 
-    NexxusApiAcl.enforceRowConstraint(app, req, 'get', req.query.type, aclConstraint, item.getData() as Record<string, unknown>);
+    NexxusApiAcl.enforceRowConstraint(app, req, 'get', type, aclConstraint, item.getData() as Record<string, unknown>);
 
     res.status(200).send({ data: item.getData() });
   }
 
+  /**
+   * Create the request's `items`, of any of the application's models, with one
+   * message: to the writer, or for transient models to the transport manager.
+   */
   private async createModel(req: CreateAppModelRequest, res: NexxusApiResponse): Promise<void> {
     const appId = req.headers['nxx-app-id'] as string;
     const app = NexxusApi.getStoredApp(appId)!;
-    const appSchema = app.getSchema();
+    const origin = NexxusApiRequestOrigin.create(req);
+    const items = NexxusApiBatch.list(req.body.items, 'items');
 
-    if (!appSchema[req.body.type]) {
-      throw new ModelNotFoundException(`Model "${req.body.type}" not found in schema for the application "${appId}"`);
+    NexxusApiBatch.checkSize(items.length, 'items');
+
+    const transient = items.map((item, i) => NexxusApiBatch.at(`items[${i}]`, () =>
+      app.isTransient(ModelRoute.modelType(app, appId, item.type))
+    ));
+
+    if (transient.some(isTransient => isTransient !== transient[0])) {
+      throw new InvalidParametersException('Transient and stored models can\'t be created in the same request');
     }
 
-    // Nexxus sets its own fields on a new record; of them, a client sends only `type`.
-    const managedFields = Object.keys(req.body).filter(field => field !== 'type' && NEXXUS_RESERVED_FIELD_NAMES.has(field));
-
-    if (managedFields.length > 0) {
-      throw new InvalidParametersException(`Field(s) "${managedFields.join('", "')}" are set by Nexxus and can't be sent`);
-    }
-
-    const aclConstraint = NexxusApiAcl.authorize(app, req, 'create', req.body.type);
-
-    let newModel: NexxusAppModel;
-
-    try {
-      newModel = new NexxusAppModel({
-        ...req.body,
-        appId: appId,
-        userId: req.user?.id
-      }, appSchema);
-    } catch (error) {
-      if (error instanceof InvalidSchemaDataException) {
-        throw new InvalidParametersException(`Invalid model data: ${error.message}`);
-      }
-
-      throw error;
-    }
-
-    // The created object must itself satisfy the row condition (e.g. a role
-    // that may only create objects it owns) — checked against the new data.
-    NexxusApiAcl.enforceRowConstraint(app, req, 'create', req.body.type, aclConstraint, newModel.getData() as Record<string, unknown>);
+    const records = items.map((item, i) => NexxusApiBatch.at(`items[${i}]`, () =>
+      ModelRoute.newRecord(app, appId, req, item as INexxusAppModel)
+    ));
 
     // Transient models bypass the writer entirely — their records are
     // notification-shaped, existing only long enough to fan out to
     // subscribers. Publishing directly to transport-manager saves the
-    // DB write and the writer's re-validate hop. The payload shape is
-    // identical (both queues accept NexxusModelCreatedPayload).
-    if (app.isTransient(req.body.type)) {
-      await NexxusApi.messageQueue.publishMessage('transport-manager', {
-        event: 'model_created',
-        data: newModel.getData(),
-      });
-    } else {
-      await NexxusApi.messageQueue.publishMessage('writer', {
-        event: 'model_created',
-        data: newModel.getData(),
-      });
-    }
+    // DB write and the writer's re-validate hop. Either queue takes the
+    // records the same way, in the request's order.
+    await NexxusApi.messageQueue.publishMessage(transient[0] ? 'transport-manager' : 'writer', {
+      event: 'model_created',
+      data: records,
+      origin: origin.toString(),
+    });
 
-    res.status(202).send({ message: 'Model created successfully!' });
+    res.status(202).send({ message: 'Model created successfully!', requestId: origin.requestId });
   }
 
+  /**
+   * Update the request's `items`, with one message to the writer. Each item
+   * names a stored record and the patches to apply to it, in order, as one
+   * write.
+   */
   private async updateModel(req: UpdateAppModelRequest, res: NexxusApiResponse): Promise<void> {
     const appId = req.headers['nxx-app-id'] as string;
     const app = NexxusApi.getStoredApp(appId)!;
-    const appSchema = app.getSchema();
+    const origin = NexxusApiRequestOrigin.create(req);
+    const items = NexxusApiBatch.list(req.body.items, 'items');
 
-    if (!appSchema[req.body.type]) {
-      throw new ModelNotFoundException(`Model "${req.body.type}" not found in schema for the application "${appId}"`);
-    }
+    const targets = items.map((item, i) => NexxusApiBatch.at(`items[${i}]`, () => ({
+      id: ModelRoute.modelId(item.id),
+      type: ModelRoute.storedModelType(app, appId, item.type, 'updated'),
+      patches: NexxusApiBatch.list(item.patches, 'patches'),
+    })));
 
-    if (app.isTransient(req.body.type)) {
-      throw new InvalidParametersException(
-        `Model "${req.body.type}" is transient (create-only) and cannot be updated`
-      );
-    }
+    NexxusApiBatch.checkSize(targets.reduce((count, target) => count + target.patches.length, 0), 'patches');
+    NexxusApiBatch.checkDistinctIds(targets);
 
-    const aclConstraint = NexxusApiAcl.authorize(app, req, 'update', req.body.type);
+    const constraints = targets.map((target, i) => NexxusApiBatch.at(`items[${i}]`, () =>
+      NexxusApiAcl.authorize(app, req, 'update', target.type)
+    ));
 
-    if (aclConstraint) {
-      const attrs = await NexxusApiAcl.loadObjectAttributes(appId, req.body.type, req.params.id);
+    const records = targets.map(({ id, type, patches }, i) => ({
+      id,
+      type,
+      appId,
+      patches: patches.map((patch, j) => NexxusApiBatch.at(`items[${i}].patches[${j}]`, () =>
+        ModelRoute.validPatch(app, { appId, id, type }, patch)
+      )),
+    }));
 
-      NexxusApiAcl.enforceRowConstraint(app, req, 'update', req.body.type, aclConstraint, attrs);
-    }
+    await ModelRoute.enforceRowConstraints(app, appId, req, 'update', targets, constraints);
 
-    try {
-      // No `userId`: the Writer stamps the record's stored owner on the event,
-      // which isn't necessarily the user sending this patch.
-      const jsonPatch = new NexxusJsonPatch({
-        ...req.body.patch,
-        metadata: {
-          appId,
-          id: req.params.id,
-          type: req.body.type
-        }
-      });
+    // No `userId`: the Writer stamps each record's stored owner on its event,
+    // which isn't necessarily the user sending these patches.
+    await NexxusApi.messageQueue.publishMessage('writer', {
+      event: 'model_updated',
+      data: records,
+      origin: origin.toString()
+    });
 
-      jsonPatch.validate(NexxusApi.getStoredApp(appId)!.getAppModelSchema(req.body.type));
-
-      await NexxusApi.messageQueue.publishMessage('writer', { event: 'model_updated', data: [ jsonPatch.get() ] });
-
-      res.status(202).send({ message: 'Model updated successfully!' });
-    } catch (error) {
-      if (error instanceof InvalidJsonPatchException) {
-        throw new InvalidParametersException(`Invalid JSON Patch: ${error.message}`);
-      }
-
-      throw error;
-    }
+    res.status(202).send({ message: 'Model updated successfully!', requestId: origin.requestId });
   }
 
+  /** Delete the request's `items`, each naming a stored record, with one message to the writer. */
   private async deleteModel(req: DeleteAppModelRequest, res: NexxusApiResponse): Promise<void> {
     const appId = req.headers['nxx-app-id'] as string;
     const app = NexxusApi.getStoredApp(appId)!;
-    const appSchema = app.getSchema();
+    const origin = NexxusApiRequestOrigin.create(req);
+    const items = NexxusApiBatch.list(req.body.items, 'items');
 
-    if (!appSchema[req.body.type]) {
-      throw new ModelNotFoundException(`Model "${req.body.type}" not found in schema for the application "${appId}"`);
-    }
+    NexxusApiBatch.checkSize(items.length, 'items');
 
-    if (app.isTransient(req.body.type)) {
-      throw new InvalidParametersException(
-        `Model "${req.body.type}" is transient (create-only) and cannot be deleted`
-      );
-    }
+    const targets: Array<AppModelTarget> = items.map((item, i) => NexxusApiBatch.at(`items[${i}]`, () => ({
+      id: ModelRoute.modelId(item.id),
+      type: ModelRoute.storedModelType(app, appId, item.type, 'deleted'),
+    })));
 
-    const aclConstraint = NexxusApiAcl.authorize(app, req, 'delete', req.body.type);
+    NexxusApiBatch.checkDistinctIds(targets);
 
-    if (aclConstraint) {
-      const attrs = await NexxusApiAcl.loadObjectAttributes(appId, req.body.type, req.params.id);
+    const constraints = targets.map((target, i) => NexxusApiBatch.at(`items[${i}]`, () =>
+      NexxusApiAcl.authorize(app, req, 'delete', target.type)
+    ));
 
-      NexxusApiAcl.enforceRowConstraint(app, req, 'delete', req.body.type, aclConstraint, attrs);
-    }
+    await ModelRoute.enforceRowConstraints(app, appId, req, 'delete', targets, constraints);
 
     // No `userId`, for the same reason as an update.
-    await NexxusApi.messageQueue.publishMessage('writer', { event: 'model_deleted', data: {
-      appId,
-      id: req.params.id,
-      type: req.body.type
-    }});
+    await NexxusApi.messageQueue.publishMessage('writer', {
+      event: 'model_deleted',
+      data: targets.map(({ id, type }) => ({ id, type, appId })),
+      origin: origin.toString()
+    });
 
-    res.status(202).send({ message: 'Model deleted successfully!' });
+    res.status(202).send({ message: 'Model deleted successfully!', requestId: origin.requestId });
   }
 
   /**
@@ -362,5 +351,140 @@ export default class ModelRoute extends NexxusApiBaseRoute {
     });
 
     res.status(200).send({ data: { count } });
+  }
+
+  /**
+   * `type`, when it names one of the application's models. Throws
+   * `ModelNotFoundException` otherwise.
+   */
+  private static modelType(app: NexxusApplication, appId: string, type: unknown): string {
+    if (typeof type !== 'string' || !Object.hasOwn(app.getSchema(), type)) {
+      throw new ModelNotFoundException(`Model "${type}" not found in schema for the application "${appId}"`);
+    }
+
+    return type;
+  }
+
+  /**
+   * `type`, when it names one of the application's stored models. Throws
+   * `ModelNotFoundException` for a model it doesn't have, and
+   * `InvalidParametersException` for a transient one.
+   */
+  private static storedModelType(app: NexxusApplication, appId: string, type: unknown, action: 'updated' | 'deleted'): string {
+    const model = ModelRoute.modelType(app, appId, type);
+
+    if (app.isTransient(model)) {
+      throw new InvalidParametersException(`Model "${model}" is transient (create-only) and cannot be ${action}`);
+    }
+
+    return model;
+  }
+
+  /** `id`, when it's a non-empty string. Throws `InvalidParametersException` otherwise. */
+  private static modelId(id: unknown): string {
+    if (typeof id !== 'string' || id === '') {
+      throw new InvalidParametersException('"id" must be a non-empty string');
+    }
+
+    return id;
+  }
+
+  /**
+   * The record an item of a create makes, checked against its model's schema
+   * and the request's ACL grant.
+   */
+  private static newRecord(app: NexxusApplication, appId: string, req: NexxusApiRequest, item: INexxusAppModel): INexxusAppModel {
+    // Nexxus sets its own fields on a new record; of them, a client sends only `type`.
+    const managedFields = Object.keys(item).filter(field => field !== 'type' && NEXXUS_RESERVED_FIELD_NAMES.has(field));
+
+    if (managedFields.length > 0) {
+      throw new InvalidParametersException(`Field(s) "${managedFields.join('", "')}" are set by Nexxus and can't be sent`);
+    }
+
+    const aclConstraint = NexxusApiAcl.authorize(app, req, 'create', item.type);
+
+    let newModel: NexxusAppModel;
+
+    try {
+      newModel = new NexxusAppModel({
+        ...item,
+        appId: appId,
+        userId: req.user?.id
+      }, app.getSchema());
+    } catch (error) {
+      if (error instanceof InvalidSchemaDataException) {
+        throw new InvalidParametersException(`Invalid model data: ${error.message}`);
+      }
+
+      throw error;
+    }
+
+    // The created object must itself satisfy the row condition (e.g. a role
+    // that may only create objects it owns) — checked against the new data.
+    NexxusApiAcl.enforceRowConstraint(app, req, 'create', item.type, aclConstraint, newModel.getData() as Record<string, unknown>);
+
+    return newModel.getData();
+  }
+
+  /**
+   * A patch of an update, checked against its model's schema, with its values
+   * as the schema keeps them (a date as a timestamp).
+   */
+  private static validPatch(
+    app: NexxusApplication,
+    metadata: NexxusJsonPatchMetadata,
+    patch: Record<string, unknown>
+  ): NexxusJsonPatchOperation {
+    // Constructed inside the `try`: the constructor rejects a malformed patch (an
+    // unknown `op`, `path` and `value` of different lengths), and that is a 400.
+    try {
+      const jsonPatch = new NexxusJsonPatch({
+        op: patch.op,
+        path: patch.path,
+        value: patch.value,
+        metadata
+      } as NexxusJsonPatchConstructor);
+
+      jsonPatch.validate(app.getAppModelSchema(metadata.type));
+
+      const { op, path, value } = jsonPatch.get();
+
+      return { op, path, value };
+    } catch (error) {
+      if (error instanceof InvalidJsonPatchException) {
+        throw new InvalidParametersException(`Invalid JSON Patch: ${error.message}`);
+      }
+
+      throw error;
+    }
+  }
+
+  /**
+   * Row-check, against the record as stored, each target whose grant has a
+   * row constraint (`constraints` holds one per target, in order). The records
+   * are read together, through `NexxusApiAcl.loadObjectsAttributes`. A denial
+   * names the target's place in the request.
+   */
+  private static async enforceRowConstraints(
+    app: NexxusApplication,
+    appId: string,
+    req: NexxusApiRequest,
+    action: NexxusAclAction,
+    targets: Array<AppModelTarget>,
+    constraints: Array<NexxusFilterQueryType | null>
+  ): Promise<void> {
+    const restricted = targets.filter((_target, i) => constraints[i] !== null);
+
+    if (restricted.length === 0) {
+      return;
+    }
+
+    const attributes = await NexxusApiAcl.loadObjectsAttributes(appId, restricted);
+
+    targets.forEach(({ id, type }, i) => {
+      NexxusApiBatch.at(`items[${i}]`, () =>
+        NexxusApiAcl.enforceRowConstraint(app, req, action, type, constraints[i] ?? null, attributes.get(id) ?? null)
+      );
+    });
   }
 }

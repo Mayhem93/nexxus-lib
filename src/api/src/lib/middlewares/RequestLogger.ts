@@ -10,7 +10,13 @@ export default (req: NexxusApiRequest, res: Response, next: NextFunction) => {
 
     NexxusApi.logger.info(
       `${req.method} ${req.originalUrl} - ${res.statusCode} - ${duration}ms`,
-      { method: req.method, url: req.originalUrl, statusCode: res.statusCode, duration },
+      {
+        method: req.method,
+        url: req.originalUrl,
+        statusCode: res.statusCode,
+        duration,
+        ...(req.requestId ? { requestId: req.requestId } : {})
+      },
       'NxxApi'
     );
   });

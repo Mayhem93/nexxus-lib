@@ -34,18 +34,36 @@ export type NexxusMessageQueueAdapterEvents = {
 export interface NexxusQueueMessage<TPayload = NexxusBaseQueuePayload> {
   payload: TPayload;
   metadata?: Record<string, any>;
+  /**
+   * How many more times the message is tried if this try fails: 0 on its last
+   * try. A failure while a service is down doesn't use one up, and a terminal
+   * failure isn't tried again. Set before every try.
+   */
+  retriesLeft?: number;
 }
 
 /**
- * What a consumer tells the adapter about the services its handler depends on.
- * A message that fails while one of them is down is retried once it is back,
- * and that failure doesn't count against the message's retries.
+ * Why a message was dead-lettered: its handler failed with a terminal
+ * `NexxusException`, or kept failing until its retries ran out.
+ */
+export type NexxusDeadLetterCause = 'terminal' | 'retries_exhausted';
+
+/**
+ * What a consumer tells the adapter about its handler. A message that fails
+ * while one of the services the handler depends on is down is retried once it
+ * is back, and that failure doesn't count against the message's retries.
  */
 export type NexxusConsumeOptions = {
   /** Whether every service the handler depends on is up right now. */
   isReady: () => boolean;
   /** Resolves once they all are. */
   waitUntilReady: () => Promise<void>;
+  /**
+   * Called once a message has been dead-lettered, with the handler's last error
+   * and why the message was given up on. Not called on retries, nor for a
+   * payload that couldn't be decoded. A rejection is logged.
+   */
+  onDeadLetter?: (message: NexxusQueueMessage<any>, error: unknown, cause: NexxusDeadLetterCause) => Promise<void>;
 };
 
 /**
@@ -71,7 +89,14 @@ export type NexxusMessageDelivery = {
   isLive: () => boolean;
 };
 
-type NexxusDeliveryOutcome = 'ack' | 'deadLetter' | 'requeue';
+/**
+ * How to settle a delivery. A decoded message that's dead-lettered also
+ * carries what `onDeadLetter` is called with.
+ */
+type NexxusDeliveryOutcome = {
+  settle: 'ack' | 'deadLetter' | 'requeue';
+  givenUp?: { message: NexxusQueueMessage<any>; error: unknown; cause: NexxusDeadLetterCause };
+};
 
 export type NexxusMessageQueueAdapterStats = {
   id: string | 'unknown';
@@ -180,8 +205,8 @@ export abstract class NexxusMessageQueueAdapter<
 
   /**
    * Encode a typed payload for the wire. JSON → Buffer, then compress if
-   * enabled. `publishMessage` calls it before handing the bytes to
-   * `doPublish`, so compression policy stays in one place.
+   * enabled. `publishMessage` and `deadLetterMessage` call it before handing
+   * the bytes to the broker, so compression policy stays in one place.
    */
   protected serializePayload<Q extends NexxusQueueName>(
     payload: NexxusQueuePayload<Q>,
@@ -325,20 +350,47 @@ export abstract class NexxusMessageQueueAdapter<
     metadata?: Record<string, any>
   ): Promise<void> {
     const content = await this.serializePayload(message);
+
+    await this.confirmed(
+      `Publishing "${(message as NexxusBaseQueuePayload).event}" to "${queueName}"`,
+      () => this.doPublish(queueName, content, metadata)
+    );
+  }
+
+  /**
+   * Dead-letter `message` as one given up on from `queueName`: it goes where
+   * that queue's dead-lettered messages go, or nowhere for a queue without a
+   * dead-letter queue. For a consumer that gives up on part of a message: it
+   * dead-letters that part as a message of its own and finishes the rest.
+   * Resolves and rejects as `publishMessage` does.
+   */
+  public async deadLetterMessage<Q extends NexxusQueueName>(queueName: Q, message: NexxusQueuePayload<Q>): Promise<void> {
+    const content = await this.serializePayload(message);
+
+    await this.confirmed(
+      `Dead-lettering "${(message as NexxusBaseQueuePayload).event}" from "${queueName}"`,
+      () => this.doDeadLetter(queueName, content)
+    );
+  }
+
+  /**
+   * Wait for the broker to confirm what `send` hands it, for up to
+   * `publishTimeout` seconds. A refusal, or no confirmation in time, is thrown
+   * as a `NexxusMessageQueuePublishException` starting with `what`.
+   */
+  private async confirmed(what: string, send: () => Promise<void>): Promise<void> {
     const timeoutSeconds = this.config.publishTimeout ?? NexxusMessageQueueAdapter.DEFAULT_PUBLISH_TIMEOUT_SECONDS;
     let timer: NodeJS.Timeout | undefined;
 
     try {
       await Promise.race([
-        this.doPublish(queueName, content, metadata),
+        send(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error(`not confirmed within ${timeoutSeconds} s`)), timeoutSeconds * 1000);
         })
       ]);
     } catch (e) {
-      throw new NexxusMessageQueuePublishException(
-        `Publishing "${(message as NexxusBaseQueuePayload).event}" to "${queueName}" failed: ${(e as Error).message}`
-      );
+      throw new NexxusMessageQueuePublishException(`${what} failed: ${(e as Error).message}`);
     } finally {
       clearTimeout(timer);
     }
@@ -353,6 +405,13 @@ export abstract class NexxusMessageQueueAdapter<
   protected abstract doPublish(queueName: NexxusQueueName, content: Buffer, metadata?: Record<string, any>): Promise<void>;
 
   /**
+   * Hand an encoded message to the broker as one given up on from `queueName`,
+   * so it lands where the broker puts the messages it dead-letters from that
+   * queue. Resolve and reject as `doPublish` does.
+   */
+  protected abstract doDeadLetter(queueName: NexxusQueueName, content: Buffer): Promise<void>;
+
+  /**
    * Register a callback to consume messages from `queueName`. The
    * (queue, callback) tuple is retained on the base so MQ reconnects
    * and external `resumeConsuming()` calls can restore the consumer
@@ -361,7 +420,8 @@ export abstract class NexxusMessageQueueAdapter<
    * A message is acked once `onMessage` resolves. When it rejects, the
    * message is retried and eventually dead-lettered — see `processDelivery`.
    * `options` lets a failure during an outage wait for the outage to end
-   * instead of using up the message's retries.
+   * instead of using up the message's retries, and tells the consumer about
+   * each message dead-lettered.
    *
    * If already connected and not paused, dispatches immediately to
    * `doConsume`. Otherwise the tuple is stashed and picked up by the
@@ -535,8 +595,9 @@ export abstract class NexxusMessageQueueAdapter<
   // ---- Delivery handling ----
 
   /**
-   * Process one delivery and settle it. Never rejects: it runs from the broker
-   * client's event handler, where a rejection would end the process.
+   * Process one delivery and settle it, then tell the consumer if it was
+   * dead-lettered. Never rejects: it runs from the broker client's event
+   * handler, where a rejection would end the process.
    */
   private async handleDelivery(
     queueName: NexxusQueueName,
@@ -549,7 +610,7 @@ export abstract class NexxusMessageQueueAdapter<
     try {
       // A message that arrives after `stopConsuming()` — the broker can still
       // be sending while the cancel is in flight — goes straight back.
-      outcome = this.stopping ? 'requeue' : await this.processDelivery(queueName, handler, options, delivery);
+      outcome = this.stopping ? { settle: 'requeue' } : await this.processDelivery(queueName, handler, options, delivery);
     } catch (err) {
       // `processDelivery` handles the handler's failures itself; this is the
       // backstop for anything else.
@@ -557,7 +618,7 @@ export abstract class NexxusMessageQueueAdapter<
         `Unexpected error processing a message from queue "${queueName}": ${NexxusMessageQueueAdapter.describeError(err)}`,
         NexxusMessageQueueAdapter.loggerLabel
       );
-      outcome = 'requeue';
+      outcome = { settle: 'requeue' };
     }
 
     if (!delivery.isLive()) {
@@ -565,17 +626,34 @@ export abstract class NexxusMessageQueueAdapter<
     }
 
     try {
-      delivery[outcome]();
+      delivery[outcome.settle]();
     } catch (err) {
       NexxusMessageQueueAdapter.logger.warn(
         `Could not settle a message from queue "${queueName}": ${NexxusMessageQueueAdapter.describeError(err)}`,
         NexxusMessageQueueAdapter.loggerLabel
       );
+
+      return;
+    }
+
+    if (outcome.givenUp && options.onDeadLetter) {
+      const { message, error, cause } = outcome.givenUp;
+
+      try {
+        await options.onDeadLetter(message, error, cause);
+      } catch (err) {
+        NexxusMessageQueueAdapter.logger.error(
+          `onDeadLetter failed for ${NexxusMessageQueueAdapter.describeMessage(queueName, message)}: ` +
+          NexxusMessageQueueAdapter.describeError(err),
+          NexxusMessageQueueAdapter.loggerLabel
+        );
+      }
     }
   }
 
   /**
-   * Run the handler until the message is done with, and say how to settle it:
+   * Run the handler until the message is done with, and say how to settle it.
+   * Before each try, the message says how many retries it has left. Then:
    *
    *   - the handler resolves → ack
    *   - it fails with a `terminal` NexxusException → dead-letter, no retries
@@ -586,6 +664,8 @@ export abstract class NexxusMessageQueueAdapter<
    *   - consumption stops, or the delivery's connection goes away → requeue
    *
    * A payload that can't be decoded never will be, so it's dead-lettered too.
+   * A decoded message that's dead-lettered comes with the handler's last error
+   * and why it was given up on, for `onDeadLetter`.
    */
   private async processDelivery(
     queueName: NexxusQueueName,
@@ -605,37 +685,38 @@ export abstract class NexxusMessageQueueAdapter<
         label
       );
 
-      return 'deadLetter';
+      return { settle: 'deadLetter' };
     }
 
-    const event = (message.payload as { event?: unknown } | null)?.event;
-    const what = `message${typeof event === 'string' ? ` "${event}"` : ''} from queue "${queueName}"`;
+    const what = NexxusMessageQueueAdapter.describeMessage(queueName, message);
     let retries = 0;
     // Stays undefined for as long as the message is to be tried again.
     let outcome: NexxusDeliveryOutcome | undefined;
 
     do {
+      message.retriesLeft = this.retryDelaysMs.length - retries;
+
       try {
         await handler(message);
 
-        outcome = 'ack';
+        outcome = { settle: 'ack' };
       } catch (err) {
         const reason = NexxusMessageQueueAdapter.describeError(err);
 
         if (this.stopping || !delivery.isLive()) {
-          outcome = 'requeue';
+          outcome = { settle: 'requeue' };
         } else if (err instanceof NexxusException && err.terminal) {
           logger.error(`Giving up on ${what}: ${reason}`, label);
-          outcome = 'deadLetter';
+          outcome = { settle: 'deadLetter', givenUp: { message, error: err, cause: 'terminal' } };
         } else if (!options.isReady()) {
           logger.warn(`Retrying ${what} once every service is back; it failed while one was down: ${reason}`, label);
 
           if (!await this.whenReady(options) || !delivery.isLive()) {
-            outcome = 'requeue';
+            outcome = { settle: 'requeue' };
           }
         } else if (retries === this.retryDelaysMs.length) {
           logger.error(`Giving up on ${what} after ${retries} retries: ${reason}`, label);
-          outcome = 'deadLetter';
+          outcome = { settle: 'deadLetter', givenUp: { message, error: err, cause: 'retries_exhausted' } };
         } else {
           const wait = this.retryDelaysMs[retries]!;
 
@@ -643,7 +724,7 @@ export abstract class NexxusMessageQueueAdapter<
           logger.warn(`Retrying ${what} in ${wait} ms (retry ${retries} of ${this.retryDelaysMs.length}): ${reason}`, label);
 
           if (!await this.delay(wait) || !delivery.isLive()) {
-            outcome = 'requeue';
+            outcome = { settle: 'requeue' };
           }
         }
       }
@@ -703,6 +784,13 @@ export abstract class NexxusMessageQueueAdapter<
 
   private static describeError(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
+  }
+
+  /** `message "<event>" from queue "<queue>"`, for log lines. */
+  private static describeMessage(queueName: NexxusQueueName, message: NexxusQueueMessage<any>): string {
+    const event = (message.payload as { event?: unknown } | null)?.event;
+
+    return `message${typeof event === 'string' ? ` "${event}"` : ''} from queue "${queueName}"`;
   }
 
   // ---- State-machine internals ----

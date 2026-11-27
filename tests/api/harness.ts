@@ -19,8 +19,8 @@ import type { Server } from 'node:http';
  * Logger                                                              *
  * ------------------------------------------------------------------ */
 export class TestLogger extends NexxusBaseLogger<Record<string, unknown>> {
-  public entries: Array<{ level: string; message: string }> = [];
-  public log(level: string, message: string): void { this.entries.push({ level, message }); }
+  public entries: Array<{ level: string; message: string; attributes?: Record<string, unknown> }> = [];
+  public log(level: string, message: string, attributes?: Record<string, unknown>): void { this.entries.push({ level, message, attributes }); }
   public async getStats(): Promise<Record<string, unknown>> { return { transports: [] }; }
   public has(level: string, re: RegExp): boolean { return this.entries.some(e => e.level === level && re.test(e.message)); }
 }
@@ -135,6 +135,9 @@ export class FakeMq extends NexxusMessageQueueAdapter<any, any, any> {
 
     mqState.published.push({ queue: queueName, message: JSON.parse(content.toString()), metadata });
   }
+
+  /** The API consumes nothing, so it has nothing to dead-letter. */
+  protected async doDeadLetter(): Promise<void> {}
 
   public async queueExists(): Promise<boolean> { return false; }
   public async createVolatileQueue(): Promise<void> {}

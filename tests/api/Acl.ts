@@ -197,7 +197,7 @@ describe('NexxusApiAcl.enforceRowConstraint', () => {
   });
 });
 
-describe('NexxusApiAcl.loadObjectAttributes', () => {
+describe('NexxusApiAcl.loadObjectsAttributes', () => {
   beforeEach(() => {
     installApiStatics();
     // After installApiStatics — the NexxusRedis constructor claims the static
@@ -207,25 +207,39 @@ describe('NexxusApiAcl.loadObjectAttributes', () => {
 
   it('reads from the field cache when it is populated', async () => {
     await new NexxusModelFieldCache('m1', { userId: 'u1', owner: 'ann' }).save();
+    await new NexxusModelFieldCache('m2', { userId: 'u2' }).save();
 
-    expect(await NexxusApiAcl.loadObjectAttributes('app1', 'runs', 'm1')).toEqual({ userId: 'u1', owner: 'ann' });
+    const attributes = await NexxusApiAcl.loadObjectsAttributes('app1', [ { id: 'm1', type: 'runs' }, { id: 'm2', type: 'runs' } ]);
+
+    expect(attributes).toEqual(new Map([ [ 'm1', { userId: 'u1', owner: 'ann' } ], [ 'm2', { userId: 'u2' } ] ]));
     // The cache exists so a write doesn't need a full read path — going to the
     // database anyway would make it pointless.
     expect(dbState.getItemsCalls).toHaveLength(0);
   });
 
-  it('falls back to the database on a cache miss', async () => {
+  it('reads what the cache misses from the database, one call per model', async () => {
+    await new NexxusModelFieldCache('m1', { userId: 'u1' }).save();
     dbState.getItemsResult = [ new NexxusAppModel(
-      { id: 'm1', type: 'runs', appId: 'app1', userId: 'u1', note: 'hi' },
+      { id: 'm2', type: 'runs', appId: 'app1', userId: 'u2', note: 'hi' },
       schema as never,
     ) ];
 
-    expect(await NexxusApiAcl.loadObjectAttributes('app1', 'runs', 'm1')).toMatchObject({ id: 'm1', userId: 'u1' });
-    expect(dbState.getItemsCalls[0]).toMatchObject({ ids: [ 'm1' ], type: 'runs', appId: 'app1' });
+    const attributes = await NexxusApiAcl.loadObjectsAttributes('app1', [
+      { id: 'm1', type: 'runs' }, { id: 'm2', type: 'runs' }, { id: 'p1', type: 'posts' },
+    ]);
+
+    expect(attributes.get('m1')).toEqual({ userId: 'u1' });
+    expect(attributes.get('m2')).toMatchObject({ id: 'm2', userId: 'u2' });
+    expect(dbState.getItemsCalls).toEqual([
+      { ids: [ 'm2' ], type: 'runs', appId: 'app1' },
+      { ids: [ 'p1' ], type: 'posts', appId: 'app1' },
+    ]);
   });
 
-  it('returns null when the object is in neither', async () => {
-    expect(await NexxusApiAcl.loadObjectAttributes('app1', 'runs', 'ghost')).toBeNull();
+  it('answers null for an object in neither', async () => {
+    const attributes = await NexxusApiAcl.loadObjectsAttributes('app1', [ { id: 'ghost', type: 'runs' } ]);
+
+    expect(attributes.get('ghost')).toBeNull();
   });
 });
 

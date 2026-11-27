@@ -40,4 +40,20 @@ describe('NexxusModelFieldCache', () => {
 
     expect(await NexxusModelFieldCache.get('m1')).toBeNull();
   });
+
+  it('reads many objects at once, keyed by id in the order asked, null for one with nothing cached', async () => {
+    await new NexxusModelFieldCache('m1', { count: 3, owner: 'u1' }).save();
+    await new NexxusModelFieldCache('m3', { active: false }).save();
+
+    const cached = await NexxusModelFieldCache.getMany([ 'm3', 'm2', 'm1' ]);
+
+    expect([ ...cached.keys() ]).toEqual([ 'm3', 'm2', 'm1' ]);
+    expect(cached.get('m1')).toEqual({ count: 3, owner: 'u1' });
+    expect(cached.get('m2')).toBeNull();
+    expect(cached.get('m3')).toEqual({ active: false });
+  });
+
+  it('reads nothing for no ids', async () => {
+    expect(await NexxusModelFieldCache.getMany([])).toEqual(new Map());
+  });
 });

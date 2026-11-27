@@ -39,6 +39,15 @@ const runPatch = () => {
   return p;
 };
 
+/** The same kind of patch, on another record. */
+const titlePatch = (id: string) => {
+  const p = new NexxusJsonPatch({ op: 'replace', path: ['title'], value: ['x'], metadata: { type: 'runs', id, appId: 'app1' } });
+
+  p.validate({ title: { type: 'string' } } as never);
+
+  return p;
+};
+
 const filter = (query: Record<string, unknown>) =>
   new NexxusFilterQuery(query as never, { status: { type: 'string', filterable: true }, count: { type: 'int', filterable: true }, tags: { type: 'array', arrayType: 'string', filterable: true } } as never);
 
@@ -179,6 +188,26 @@ describe('NexxusElasticsearchDb.createItems', () => {
 
     expect(err.terminal).toBe(false);
   });
+
+  it('writes the other items when one fails, setting their version', async () => {
+    const refused = appModel({ id: 'r1' });
+    const written = appModel({ id: 'r2' });
+
+    state.bulkResult = {
+      errors: true,
+      items: [
+        { create: { status: 400, error: { type: 'mapper_parsing_exception', reason: 'failed to parse field [count]' } } },
+        { create: { status: 201, _version: 1 } },
+      ],
+    };
+
+    const err = await db().createItems([ refused, written ]).catch((e: unknown) => e) as NexxusDatabaseItemsFailedException;
+
+    expect(err.failures.map(f => f.id)).toEqual([ 'r1' ]);
+    expect((written.getData() as { version?: number }).version).toBe(1);
+    expect((refused.getData() as { version?: number }).version).toBeUndefined();
+    expect(err.results).toEqual(new Map());
+  });
 });
 
 describe('NexxusElasticsearchDb.searchItems', () => {
@@ -243,6 +272,22 @@ describe('NexxusElasticsearchDb.getItems', () => {
     expect(err).toBeInstanceOf(NexxusDatabaseItemsFailedException);
     expect(err.message).toBe('getItems failed for "app1" (shard_not_available_exception: no shard)');
     expect(err.terminal).toBe(false);
+  });
+
+  it('reports the documents it could read alongside one it could not', async () => {
+    state.mget = () => ({
+      docs: [
+        { _id: 'app1', error: { type: 'shard_not_available_exception', reason: 'no shard' } },
+        { _id: 'app2', found: true, _source: { id: 'app2', type: 'application', signingSecret: 's', name: 'B', schema: { runs: { fields: { n: { type: 'string' } } } } } },
+        { _id: 'missing', found: false },
+      ],
+    });
+
+    const err = await db().getItems({ type: 'application', ids: ['app1', 'app2', 'missing'] }).catch((e: unknown) => e) as NexxusDatabaseItemsFailedException;
+
+    expect([ ...err.results.keys() ]).toEqual([ 'app2', 'missing' ]);
+    expect(err.results.get('app2')).toBeInstanceOf(NexxusApplication);
+    expect(err.results.get('missing')).toBeNull();
   });
 
   it('reports a document as missing when its model has no index yet', async () => {
@@ -403,6 +448,22 @@ describe('NexxusElasticsearchDb.updateItems', () => {
     expect(conflicted.terminal).toBe(false);
   });
 
+  it('reports the other documents alongside one it could not update', async () => {
+    state.bulkResult = {
+      errors: true,
+      items: [
+        { update: { status: 200, _id: 'r1', _version: 4, get: { _source: { title: 'hello' } } } },
+        { update: { status: 400, _id: 'r2', error: { type: 'script_exception', reason: 'runtime error' } } },
+        { update: { status: 404, _id: 'r3', error: { type: 'document_missing_exception' } } },
+      ],
+    };
+
+    const err = await db().updateItems([ runPatch(), titlePatch('r2'), titlePatch('r3') ]).catch((e: unknown) => e) as NexxusDatabaseItemsFailedException;
+
+    expect(err.failures.map(f => f.id)).toEqual([ 'r2' ]);
+    expect(err.results).toEqual(new Map<string, unknown>([ [ 'r1', { id: 'r1', title: 'hello', version: 4 } ], [ 'r3', null ] ]));
+  });
+
   it('throws, terminal, when a patch has nothing it can apply', async () => {
     // A valid incr patch (int field), then corrupt the recorded field type so
     // updateItems' switch hits the "incr not supported for this type" branch and
@@ -418,6 +479,21 @@ describe('NexxusElasticsearchDb.updateItems', () => {
     expect(err.message).toBe('updateItems failed for "r1" (no supported operation to apply)');
     expect(err.terminal).toBe(true);
     expect(state.calls.bulk).toHaveLength(0);
+  });
+
+  it('updates the other documents when one has nothing it can apply', async () => {
+    const p = new NexxusJsonPatch({ op: 'incr', path: ['count'], value: [1], metadata: { type: 'runs', id: 'r1', appId: 'app1' } });
+
+    p.validate({ count: { type: 'int' } } as never);
+    (p.get().metadata as { pathFieldTypes: string[] }).pathFieldTypes = ['string'];
+    state.bulkResult = { items: [{ update: { status: 200, _id: 'r2', _version: 2, get: { _source: { title: 'x' } } } }] };
+
+    const err = await db().updateItems([ p, titlePatch('r2') ]).catch((e: unknown) => e) as NexxusDatabaseItemsFailedException;
+
+    expect(state.calls.bulk[0].operations).toHaveLength(2);
+    expect(state.calls.bulk[0].operations[0].update._id).toBe('r2');
+    expect(err.failures).toEqual([ { id: 'r1', reason: 'no supported operation to apply', terminal: true } ]);
+    expect(err.results).toEqual(new Map([ [ 'r2', { id: 'r2', title: 'x', version: 2 } ] ]));
   });
 
   it('throws when a non-builtin patch is missing its appId', async () => {
@@ -470,6 +546,23 @@ describe('NexxusElasticsearchDb.deleteItems + countItems', () => {
     expect(state.calls.bulk).toHaveLength(0);
   });
 
+  it('deletes the other items when one item\'s fields cannot be read, and reports them', async () => {
+    state.mget = () => ({
+      docs: [
+        { _id: 'r1', error: { type: 'shard_not_available_exception' } },
+        { _id: 'r2', found: true, _source: { userId: 'owner-2' } },
+      ],
+    });
+    state.bulkResult = { items: [{ delete: { status: 200, result: 'deleted' } }] };
+
+    const err = await db().deleteItems([ appModel({ id: 'r1' }), appModel({ id: 'r2' }) ], { returnFields: new Set([ 'userId' ]) })
+      .catch((e: unknown) => e) as NexxusDatabaseItemsFailedException;
+
+    expect(state.calls.bulk[0].operations).toEqual([ { delete: { _index: 'nxx-app-app1-runs', _id: 'r2' } } ]);
+    expect(err.failures.map(f => f.id)).toEqual([ 'r1' ]);
+    expect(err.results).toEqual(new Map([ [ 'r2', { id: 'r2', userId: 'owner-2' } ] ]));
+  });
+
   it('throws for an item it could not delete', async () => {
     state.bulkResult = { errors: true, items: [{ delete: { status: 503, error: { type: 'unavailable_shards_exception' } } }] };
 
@@ -477,6 +570,23 @@ describe('NexxusElasticsearchDb.deleteItems + countItems', () => {
 
     expect(err.message).toBe('deleteItems failed for "r1" (unavailable_shards_exception)');
     expect(err.terminal).toBe(false);
+  });
+
+  it('reports the other items alongside one it could not delete', async () => {
+    state.bulkResult = {
+      errors: true,
+      items: [
+        { delete: { status: 200, result: 'deleted' } },
+        { delete: { status: 503, error: { type: 'unavailable_shards_exception' } } },
+        { delete: { status: 404, result: 'not_found' } },
+      ],
+    };
+
+    const err = await db().deleteItems([ appModel({ id: 'r1' }), appModel({ id: 'r2' }), appModel({ id: 'r3' }) ])
+      .catch((e: unknown) => e) as NexxusDatabaseItemsFailedException;
+
+    expect(err.failures.map(f => f.id)).toEqual([ 'r2' ]);
+    expect(err.results).toEqual(new Map<string, unknown>([ [ 'r1', { id: 'r1' } ], [ 'r3', null ] ]));
   });
 
   it('countItems returns the ES count', async () => {

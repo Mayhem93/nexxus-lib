@@ -222,7 +222,7 @@ patch.get();
 | `decr` | `int`, `float`, `date` | subtract from a number (a missing value counts as `0`) |
 | `remove` | `array` | take elements out: `{ v }` removes every element equal to `v` (arrays of primitives only), `{ i }` the element at index `i` (nothing past the end) |
 
-**Metadata:** `{ appId?, id, type, userId? }`. `appId` is required for every model type **except** `setting` (which is deployment-scoped and has no owning app). `validate(schema)` normalizes values in place (e.g. date strings → integer timestamps) and rejects patches that target the reserved `version` field.
+**Metadata:** `{ appId?, id, type, userId? }`. `appId` is required for every model type **except** `setting` (which is deployment-scoped and has no owning app). The constructor throws `InvalidJsonPatchException` for an unknown `op`, `path` and `value` of different lengths, or a path that isn't a string. `validate(schema)` normalizes values in place (e.g. date strings → integer timestamps) and rejects patches that target the reserved `version` field.
 
 This class is constructed and validated by the API when a client submits an update, and by the Writer worker (which, for example, adds its own `replace` patch on `updatedAt` before persisting) — see the `api` and `worker` packages for real call sites.
 

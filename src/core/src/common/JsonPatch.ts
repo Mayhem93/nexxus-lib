@@ -45,6 +45,9 @@ export type NexxusJsonPatchInternal = {
   metadata: NexxusJsonPatchMetadataInternal;
 };
 
+/** A patch on its own: one operation on one or more paths, with a value for each. */
+export type NexxusJsonPatchOperation = Pick<NexxusJsonPatchInternal, 'op' | 'path' | 'value'>;
+
 
 type NexxusJsonPatchMetadataInternal = NexxusJsonPatchMetadata & {
   pathFieldTypes?: NexxusModelFieldType[]; // types of each path field, for easier validation
@@ -220,6 +223,10 @@ export class NexxusJsonPatch {
 
     if (fullPatch.path.length !== fullPatch.value.length) {
       throw new InvalidJsonPatchException(`Path and value arrays must have the same length`);
+    }
+
+    if (!fullPatch.path.every(path => typeof path === 'string')) {
+      throw new InvalidJsonPatchException(`Patch paths must be strings`);
     }
 
     if (!fullPatch.metadata || typeof fullPatch.metadata !== 'object') {

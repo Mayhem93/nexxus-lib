@@ -359,7 +359,17 @@ describe('GET /user/me', () => {
 });
 
 describe('PUT /user', () => {
-  const patch = (body: unknown, headers = as()) => send('PUT', '/user', body, headers);
+  const patch = (patches: unknown, headers = as()) => send('PUT', '/user', { patches }, headers);
+
+  /** An application whose users have an `age` and some `tags` in their details. */
+  const DETAILS_APP = {
+    auth: {
+      strategies: { local: {} },
+      userDetailSchema: { default: { age: { type: 'int', required: false }, tags: { type: 'array', arrayType: 'string', required: false } } },
+    },
+  };
+
+  const ageTo = (age: number) => ({ op: 'replace', path: [ 'details.age' ], value: [ age ] });
 
   beforeEach(() => {
     installApiStatics();
@@ -368,54 +378,79 @@ describe('PUT /user', () => {
 
   afterEach(async () => { await server.close(); });
 
-  it('applies a patch to the caller\'s own record', async () => {
-    await serve(makeAuthApp({
-      auth: { strategies: { local: {} }, userDetailSchema: { default: { age: { type: 'int', required: false } } } },
-    }));
+  it('applies the patches to the caller\'s own record, in order, as one write', async () => {
+    await serve(makeAuthApp(DETAILS_APP));
 
-    const res = await patch({ patch: { op: 'replace', path: [ 'details.age' ], value: [ 31 ] } });
+    const res = await patch([ ageTo(31), { op: 'incr', path: [ 'details.age' ], value: [ 1 ] } ]);
 
     expect(res.status).toBe(200);
+    expect(dbState.updateCalls).toHaveLength(1);
 
-    const patches = dbState.updateCalls[0]!.patches;
+    const patches = dbState.updateCalls[0]!.patches.map((p: any) => p.get());
 
-    expect(patches[0].get()).toMatchObject({ path: [ 'details.age' ], metadata: { id: 'u1', appId: 'app1' } });
+    expect(patches[0]).toMatchObject({ op: 'replace', path: [ 'details.age' ], value: [ 31 ], metadata: { id: 'u1', appId: 'app1' } });
+    expect(patches[1]).toMatchObject({ op: 'incr', path: [ 'details.age' ], value: [ 1 ] });
     // Always stamped, so a client can't update without moving updatedAt.
-    expect(patches[1].get().path).toEqual([ 'updatedAt' ]);
+    expect(patches[2].path).toEqual([ 'updatedAt' ]);
   });
 
   it('404s when the account behind the token no longer exists', async () => {
-    await serve(makeAuthApp({
-      auth: { strategies: { local: {} }, userDetailSchema: { default: { age: { type: 'int', required: false } } } },
-    }));
+    await serve(makeAuthApp(DETAILS_APP));
     dbState.missingIds = [ 'u1' ];
 
-    const res = await patch({ patch: { op: 'replace', path: [ 'details.age' ], value: [ 31 ] } });
+    const res = await patch([ ageTo(31) ]);
 
     expect(res.status).toBe(404);
     expect(res.body).toMatchObject({ error: 'NotFoundException', message: 'User "u1" no longer exists' });
   });
 
-  it('rejects a patch with no path or value arrays', async () => {
+  it('refuses a missing, empty or non-array patches list', async () => {
     await serve(makeAuthApp());
 
-    // `{"patch":{}}` used to reach `patch.path.filter` and surface as a 500.
-    for (const body of [ {}, { patch: {} }, { patch: { path: 'details.age' } }, { patch: { path: [], value: 'x' } } ]) {
-      const res = await patch(body);
+    for (const body of [ {}, { patches: [] }, { patches: ageTo(31) } ]) {
+      const res = await send('PUT', '/user', body, as());
 
       expect(res.status).toBe(400);
-      expect(res.body.error).toBe('InvalidParametersException');
+      expect(res.body).toEqual({ error: 'InvalidParametersException', message: '"patches" must be a non-empty array' });
     }
+
+    expect(dbState.updateCalls).toHaveLength(0);
+  });
+
+  it('takes at most maxBatchSize patches, 20 by default', async () => {
+    await serve(makeAuthApp(DETAILS_APP));
+
+    expect((await patch(Array.from({ length: 20 }, () => ageTo(31)))).status).toBe(200);
+
+    const res = await patch(Array.from({ length: 21 }, () => ageTo(31)));
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('A request takes at most 20 patches, not 21');
+    expect(dbState.updateCalls).toHaveLength(1);
+  });
+
+  it('rejects a patch with no path or value arrays, naming it', async () => {
+    await serve(makeAuthApp(DETAILS_APP));
+
+    for (const malformed of [ {}, { path: 'details.age' }, { path: [], value: 'x' }, { path: [ 5 ], value: [ 1 ] } ]) {
+      const res = await patch([ ageTo(31), malformed ]);
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ error: 'InvalidParametersException', message: 'patches[1]: Invalid or missing patch data' });
+    }
+
+    expect((await patch([ ageTo(31), 'details.age' ])).body.message).toBe('patches[1] must be an object');
+    expect(dbState.updateCalls).toHaveLength(0);
   });
 
   it.each([ 'username', 'userType', 'authProviders', 'devices', 'createdAt', 'updatedAt' ])(
     'refuses to patch %s', async (path) => {
       await serve(makeAuthApp());
 
-      const res = await patch({ patch: { op: 'replace', path: [ path ], value: [ 'x' ] } });
+      const res = await patch([ { op: 'replace', path: [ path ], value: [ 'x' ] } ]);
 
       expect(res.status).toBe(400);
-      expect(res.body.message).toMatch(/cannot be updated/);
+      expect(res.body.message).toBe(`patches[0]: Invalid patch paths: "${path}" cannot be updated`);
     });
 
   /**
@@ -427,19 +462,17 @@ describe('PUT /user', () => {
     await serve(makeAuthApp());
 
     for (const path of [ 'details.$auth_google', 'details.$auth_google.id', 'details.$anything' ]) {
-      const res = await patch({ patch: { op: 'replace', path: [ path ], value: [ { id: 'victim' } ] } });
+      const res = await patch([ { op: 'replace', path: [ path ], value: [ { id: 'victim' } ] } ]);
 
       expect(res.status).toBe(400);
       expect(res.body.message).toMatch(/cannot be updated/);
     }
   });
 
-  it('names every forbidden path it found, not just the first', async () => {
+  it('names every forbidden path it found in a patch, not just the first', async () => {
     await serve(makeAuthApp());
 
-    const res = await patch({
-      patch: { op: 'replace', path: [ 'userType', 'devices' ], value: [ 'admin', [] ] },
-    });
+    const res = await patch([ { op: 'replace', path: [ 'userType', 'devices' ], value: [ 'admin', [] ] } ]);
 
     expect(res.body.message).toMatch(/userType, devices/);
   });
@@ -447,12 +480,26 @@ describe('PUT /user', () => {
   it('hashes a password before it reaches the patch', async () => {
     await serve(makeAuthApp());
 
-    await patch({ patch: { op: 'replace', path: [ 'password' ], value: [ 'hunter2' ] } });
+    await patch([ { op: 'replace', path: [ 'password' ], value: [ 'hunter2' ] } ]);
 
     const value = dbState.updateCalls[0]!.patches[0].get().value[0];
 
     expect(value).not.toBe('hunter2');
     expect(value).toMatch(/^\$2[aby]\$/);
+  });
+
+  it('hashes each password in a patch', async () => {
+    await serve(makeAuthApp());
+
+    await patch([ { op: 'replace', path: [ 'password', 'password' ], value: [ 'hunter2', 'hunter3' ] } ]);
+
+    const values = dbState.updateCalls[0]!.patches[0].get().value;
+
+    expect(values).toHaveLength(2);
+
+    for (const value of values) {
+      expect(value).toMatch(/^\$2[aby]\$/);
+    }
   });
 
   it('takes a password only as a non-empty string, replaced', async () => {
@@ -465,44 +512,45 @@ describe('PUT /user', () => {
       { op: 'replace', path: [ 'password' ], value: [ 42 ] },
       { op: 'replace', path: [ 'password' ], value: [ '' ] },
     ]) {
-      const res = await patch({ patch: body });
+      const res = await patch([ body ]);
 
       expect(res.status).toBe(400);
-      expect(res.body.message).toBe('"password" can only be replaced, with a non-empty string');
+      expect(res.body.message).toBe('patches[0]: "password" can only be replaced, with a non-empty string');
     }
 
     expect(dbState.updateCalls).toHaveLength(0);
   });
 
   it('removes from an array in the details', async () => {
-    await serve(makeAuthApp({
-      auth: { strategies: { local: {} }, userDetailSchema: { default: { tags: { type: 'array', arrayType: 'string', required: false } } } },
-    }));
+    await serve(makeAuthApp(DETAILS_APP));
 
-    const res = await patch({ patch: { op: 'remove', path: [ 'details.tags' ], value: [ { v: 'old' } ] } });
+    const res = await patch([ { op: 'remove', path: [ 'details.tags' ], value: [ { v: 'old' } ] } ]);
 
     expect(res.status).toBe(200);
     expect(dbState.updateCalls[0]!.patches[0].get()).toMatchObject({ op: 'remove', path: [ 'details.tags' ], value: [ { v: 'old' } ] });
   });
 
-  it('adds the local provider when an OAuth-only account sets a password', async () => {
+  it('adds the local provider once when an OAuth-only account sets a password', async () => {
     await serve(makeAuthApp());
 
     // Setting a password is what makes local login possible, so the account has
     // to start claiming it.
     const oauthOnly = { ...USER as object, authProviders: [ 'google' ] };
 
-    await patch({ patch: { op: 'replace', path: [ 'password' ], value: [ 'hunter2' ] } }, as(oauthOnly));
+    await patch([
+      { op: 'replace', path: [ 'password' ], value: [ 'hunter2' ] },
+      { op: 'replace', path: [ 'password' ], value: [ 'hunter3' ] },
+    ], as(oauthOnly));
 
     const paths = dbState.updateCalls[0]!.patches.map((p: any) => p.get().path[0]);
 
-    expect(paths).toContain('authProviders');
+    expect(paths.filter((path: string) => path === 'authProviders')).toHaveLength(1);
   });
 
   it('does not re-add the local provider when the account already has it', async () => {
     await serve(makeAuthApp());
 
-    await patch({ patch: { op: 'replace', path: [ 'password' ], value: [ 'hunter2' ] } });
+    await patch([ { op: 'replace', path: [ 'password' ], value: [ 'hunter2' ] } ]);
 
     const paths = dbState.updateCalls[0]!.patches.map((p: any) => p.get().path[0]);
 
@@ -514,36 +562,33 @@ describe('PUT /user', () => {
 
     // Tokens outlive config edits: a 7-day token minted for a user type that
     // has since been removed is a server-side inconsistency, not bad input.
-    const res = await patch(
-      { patch: { op: 'replace', path: [ 'details.age' ], value: [ 31 ] } },
-      as({ ...USER as object, userType: 'removed-since' }),
-    );
+    const res = await patch([ ageTo(31) ], as({ ...USER as object, userType: 'removed-since' }));
 
     expect(res.status).toBe(500);
     expect(dbState.updateCalls).toHaveLength(0);
   });
 
-  it('rejects a patch the user schema does not allow', async () => {
-    await serve(makeAuthApp());
+  it('rejects a patch the user schema does not allow, naming it', async () => {
+    await serve(makeAuthApp(DETAILS_APP));
 
-    const res = await patch({ patch: { op: 'replace', path: [ 'details.ghost' ], value: [ 'x' ] } });
+    const res = await patch([ ageTo(31), { op: 'replace', path: [ 'details.ghost' ], value: [ 'x' ] } ]);
 
     expect(res.status).toBe(400);
-    expect(res.body.message).toMatch(/Invalid JSON Patch/);
+    expect(res.body.message).toMatch(/^patches\[1\]: Invalid JSON Patch: /);
     expect(dbState.updateCalls).toHaveLength(0);
   });
 
-  it('400s a patch it cannot even construct — it used to escape as a 500', async () => {
+  it('400s a patch it cannot even construct', async () => {
     await serve(makeAuthApp());
 
     for (const body of [
       { op: 'move', path: [ 'details.age' ], value: [ 1 ] },
       { op: 'replace', path: [ 'details.age', 'details.city' ], value: [ 1 ] },
     ]) {
-      const res = await patch({ patch: body });
+      const res = await patch([ body ]);
 
       expect(res.status).toBe(400);
-      expect(res.body).toMatchObject({ error: 'InvalidParametersException', message: expect.stringMatching(/^Invalid JSON Patch: /) });
+      expect(res.body).toMatchObject({ error: 'InvalidParametersException', message: expect.stringMatching(/^patches\[0\]: Invalid JSON Patch: /) });
     }
 
     expect(dbState.updateCalls).toHaveLength(0);
@@ -552,12 +597,12 @@ describe('PUT /user', () => {
   it('401s without a token and 400s without a principal', async () => {
     await serve(makeAuthApp());
 
-    expect((await patch({ patch: { op: 'replace', path: [ 'x' ], value: [ 1 ] } }, APP_ONLY)).status).toBe(401);
+    expect((await patch([ { op: 'replace', path: [ 'x' ], value: [ 1 ] } ], APP_ONLY)).status).toBe(401);
 
     await server.close();
     await serve(makeApp(), false);
 
-    expect((await patch({ patch: { op: 'replace', path: [ 'x' ], value: [ 1 ] } }, APP_ONLY)).status).toBe(400);
+    expect((await patch([ { op: 'replace', path: [ 'x' ], value: [ 1 ] } ], APP_ONLY)).status).toBe(400);
   });
 });
 

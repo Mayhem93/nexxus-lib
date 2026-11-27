@@ -12,6 +12,7 @@ import './SchemaValidator';
 import './BaseModel';
 import './FilterQuery';
 import './JsonPatch';
+import './RequestOrigin';
 import './Application';
 import './Token';
 import './AppModel';

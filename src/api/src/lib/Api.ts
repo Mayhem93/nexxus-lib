@@ -96,6 +96,7 @@ import { readFileSync } from 'node:fs';
 import { IncomingHttpHeaders, Server as HttpServer } from 'node:http';
 import https from 'node:https';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 
 import Express from 'express';
 import helmet from 'helmet';
@@ -104,8 +105,10 @@ import passport from 'passport';
 export type NexxusApiHeaders = {
   'nxx-app-id'?: Readonly<string>;
   /**
-   * The connection a subscription request is for, as the transport's `register`
-   * reply named it. Only connections of the token's own device can be named.
+   * The connection a request comes from, as the transport's `register` reply
+   * named it: the one a subscription is for, or the one told how a create,
+   * update or delete ended. Only connections of the token's own device can be
+   * named.
    */
   'nxx-connection-id'?: Readonly<string>;
 };
@@ -123,6 +126,11 @@ export interface NexxusApiRequest extends Express.Request {
    * verified.
    */
   deviceId?: string;
+  /**
+   * The id a create, update or delete was given (see `NexxusApiRequestOrigin`).
+   * Its `202` answer returns it, and its log line carries it.
+   */
+  requestId?: string;
   /**
    * Verified redirect-flow state, set by an OAuth strategy's `handleCallback`
    * once the signature has been checked and the nonce redeemed. The passport
@@ -188,6 +196,11 @@ export type NexxusApiConfig = {
   };
   /** Largest request body, in bytes, the API reads; a larger one is answered `413`. */
   maxBodySize?: number;
+  /**
+   * The most items a create or a delete takes, and the most patches an update
+   * or `PUT /user` takes, 10–100. Default `20`.
+   */
+  maxBatchSize?: number;
   /**
    * How many proxies in front of the API add the client's address to
    * `X-Forwarded-For`. The client's address is then the one that many entries
@@ -569,19 +582,10 @@ export class NexxusApi extends NexxusBaseService<NexxusApiConfig, {}, NexxusApiS
     // while connections are still being refused — and the next thing it does is
     // register with Hub, advertising a port this node can't yet serve. A bind
     // failure (EADDRINUSE) also surfaces here as a rejection instead of an
-    // unhandled 'error' event.
-    await new Promise<void>((resolve, reject) => {
-      const server = this.server!;
-      const onError = (err: Error): void => { server.off('listening', onListening); reject(err); };
-      const onListening = (): void => { server.off('error', onError); resolve(); };
-
-      if (server.listening) {
-        return resolve();
-      }
-
-      server.once('listening', onListening);
-      server.once('error', onError);
-    });
+    // unhandled 'error' event: `once()` rejects when 'error' comes first.
+    if (!this.server.listening) {
+      await once(this.server, 'listening');
+    }
 
     NexxusApi.logger.info(
       `API service is listening on port ${this.config.port}`,

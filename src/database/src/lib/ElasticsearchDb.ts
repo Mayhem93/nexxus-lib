@@ -177,6 +177,22 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
   }
 
   /**
+   * The exception for a call some of whose items failed, carrying what the call
+   * reports for the others: `results` without the failed ids.
+   */
+  private static itemsFailed<T>(
+    operation: string,
+    failures: Array<NexxusDatabaseItemFailure>,
+    results: NexxusDbItemResults<T>
+  ): NexxusDatabaseItemsFailedException {
+    for (const failure of failures) {
+      results.delete(failure.id);
+    }
+
+    return new NexxusDatabaseItemsFailedException(operation, failures, results);
+  }
+
+  /**
    * Which `@elastic/elasticsearch` error types mean "ES is unreachable"
    * versus "ES answered but the request was bad". `ResponseError`
    * (bad query, missing doc, 4xx / 5xx) is intentionally excluded —
@@ -401,36 +417,31 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
       NexxusElasticsearchDb.logger.debug('Executing Elasticsearch bulk create', { request: bulkReq }, NexxusDatabaseAdapter.loggerLabel);
 
       const dbResult = await this.client.bulk({ operations: bulkReq.body, refresh: waitForRefresh ? 'wait_for' : false });
+      const failures: Array<NexxusDatabaseItemFailure> = [];
 
-      if (dbResult.errors) {
-        // Bulk items come back in the order they were sent.
-        const failures = dbResult.items.flatMap((item, i) => {
-          const result = item.create;
+      // Bulk items come back in the order they were sent.
+      collection.forEach((item, i) => {
+        const result = dbResult.items[i]?.create;
 
-          if (!result?.error) {
-            return [];
-          }
-
-          const failure = NexxusElasticsearchDb.itemFailure(String(collection[i]!.getData().id), result.status, result.error);
+        if (result?.error) {
+          const failure = NexxusElasticsearchDb.itemFailure(String(item.getData().id), result.status, result.error);
 
           // 409: the id is already stored, which no retry changes.
-          return [ result.status === 409 ? { ...failure, terminal: true, alreadyExists: true } : failure ];
-        });
+          failures.push(result.status === 409 ? { ...failure, terminal: true, alreadyExists: true } : failure);
 
-        if (failures.length > 0) {
-          throw new NexxusDatabaseItemsFailedException('createItems', failures);
+          return;
         }
-      }
 
-      // Back-fill the adapter-assigned version onto each successfully-written AppModel.
-      // Built-in models (Application, User) do not carry a version field.
-      collection.forEach((item, i) => {
-        const createResult = dbResult.items[i]?.create;
-
-        if (item instanceof NexxusAppModel && createResult?._version !== undefined) {
-          (item.getData() as INexxusAppModel).version = createResult._version;
+        // Back-fill the adapter-assigned version onto each written AppModel.
+        // Built-in models (Application, User) do not carry a version field.
+        if (item instanceof NexxusAppModel && result?._version !== undefined) {
+          (item.getData() as INexxusAppModel).version = result._version;
         }
       });
+
+      if (failures.length > 0) {
+        throw new NexxusDatabaseItemsFailedException('createItems', failures);
+      }
     }, 'createItems');
   }
 
@@ -603,7 +614,7 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
       }
 
       if (failures.length > 0) {
-        throw new NexxusDatabaseItemsFailedException('getItems', failures);
+        throw NexxusElasticsearchDb.itemsFailed('getItems', failures, results);
       }
 
       return results;
@@ -755,6 +766,7 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
       for (const bucket of docBuckets.values()) {
         if (bucket.scriptLines.length === 0) {
           // Nothing in the patches could be expressed, and nothing ever will be.
+          // The other documents are still updated.
           failures.push({ id: bucket.id, reason: 'no supported operation to apply', terminal: true });
 
           continue;
@@ -773,11 +785,11 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
         sentIds.push(bucket.id);
       }
 
-      if (failures.length > 0) {
-        throw new NexxusDatabaseItemsFailedException('updateItems', failures);
-      }
-
       if (bulkBody.length === 0) {
+        if (failures.length > 0) {
+          throw NexxusElasticsearchDb.itemsFailed('updateItems', failures, results);
+        }
+
         NexxusElasticsearchDb.logger.warn('No items to update in Elasticsearch database', NexxusDatabaseAdapter.loggerLabel);
 
         return results;
@@ -814,7 +826,7 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
       });
 
       if (failures.length > 0) {
-        throw new NexxusDatabaseItemsFailedException('updateItems', failures);
+        throw NexxusElasticsearchDb.itemsFailed('updateItems', failures, results);
       }
 
       return results;
@@ -869,32 +881,34 @@ export class NexxusElasticsearchDb extends NexxusDatabaseAdapter<ElasticsearchCo
             beforeDelete.set(doc._id, (doc._source ?? {}) as Record<string, unknown>);
           }
         }
-
-        // Nothing is deleted when what was asked for can't be returned.
-        if (failures.length > 0) {
-          throw new NexxusDatabaseItemsFailedException('deleteItems', failures);
-        }
       }
 
-      const operations: Array<BulkOperationContainer> = targets.map(target => ({ delete: target }));
-      const deleted = await this.client.bulk({ operations });
+      // An item whose fields asked for can't be returned isn't deleted; the
+      // others are.
+      const unreadable = new Set(failures.map(failure => failure.id));
+      const toDelete = targets.filter(target => !unreadable.has(target._id));
 
-      // Bulk items come back in the order they were sent. Whether a document
-      // existed is decided here, by the delete — not by the read above.
-      deleted.items.forEach((item, i) => {
-        const id = targets[i]!._id;
-        const result = item.delete;
+      if (toDelete.length > 0) {
+        const operations: Array<BulkOperationContainer> = toDelete.map(target => ({ delete: target }));
+        const deleted = await this.client.bulk({ operations });
 
-        if (result && result.status >= 200 && result.status < 300) {
-          results.set(id, { id, ...beforeDelete.get(id) } as Partial<AnyNexxusModelData>);
-        } else if (result?.status !== 404) {
-          // A 404 — already gone, or its whole index never existed — leaves it `null`.
-          failures.push(NexxusElasticsearchDb.itemFailure(id, result?.status, result?.error));
-        }
-      });
+        // Bulk items come back in the order they were sent. Whether a document
+        // existed is decided here, by the delete — not by the read above.
+        deleted.items.forEach((item, i) => {
+          const id = toDelete[i]!._id;
+          const result = item.delete;
+
+          if (result && result.status >= 200 && result.status < 300) {
+            results.set(id, { id, ...beforeDelete.get(id) } as Partial<AnyNexxusModelData>);
+          } else if (result?.status !== 404) {
+            // A 404 — already gone, or its whole index never existed — leaves it `null`.
+            failures.push(NexxusElasticsearchDb.itemFailure(id, result?.status, result?.error));
+          }
+        });
+      }
 
       if (failures.length > 0) {
-        throw new NexxusDatabaseItemsFailedException('deleteItems', failures);
+        throw NexxusElasticsearchDb.itemsFailed('deleteItems', failures, results);
       }
 
       return results;

@@ -76,7 +76,8 @@ export class NexxusRabbitMqBootstrapper
   private static readonly LOGGER_LABEL = 'NxxMqBootstrap';
   private static readonly VHOST = '/nexxus';
   private static readonly SYSTEM_MESSAGES_EXCHANGE = 'systemMessages';
-  private static readonly DEAD_LETTER_EXCHANGE = 'deadLetters';
+  /** Where the stage queues' dead-lettered messages go, routed by the stage's name. */
+  public static readonly DEAD_LETTER_EXCHANGE = 'deadLetters';
   private static readonly DEAD_LETTER_POLICY = 'nexxus-dead-letter';
   private static readonly DEAD_LETTER_RETENTION_POLICY = 'nexxus-dead-letter-retention';
 

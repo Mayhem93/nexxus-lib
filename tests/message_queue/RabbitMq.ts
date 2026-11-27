@@ -160,6 +160,55 @@ describe('NexxusRabbitMq publishMessage', () => {
   });
 });
 
+describe('NexxusRabbitMq deadLetterMessage', () => {
+  it('publishes to the deadLetters exchange under the queue\'s name, as the broker dead-letters from that queue', async () => {
+    const a = makeAdapter();
+
+    await a.connect();
+    await a.deadLetterMessage('writer' as never, { event: 'model_updated', data: [ 1 ] } as never);
+
+    const [ exchange, routingKey, buf, opts ] = mainChannel().publish.mock.calls[0];
+
+    expect(exchange).toBe('deadLetters');
+    expect(routingKey).toBe('writer');
+    expect(JSON.parse((buf as Buffer).toString())).toEqual({ event: 'model_updated', data: [ 1 ] });
+    expect(opts).toMatchObject({ persistent: true, contentType: 'application/json' });
+    expect(mainChannel().sendToQueue).not.toHaveBeenCalled();
+  });
+
+  it('says where it was dead-lettered from and when, in place of the broker\'s x-death', async () => {
+    const a = makeAdapter();
+    const before = Date.now();
+
+    await a.connect();
+    await a.deadLetterMessage('writer' as never, { event: 'model_updated' } as never);
+
+    const { headers } = mainChannel().publish.mock.calls[0][3];
+    const at = Date.parse(headers['nexxus-dead-lettered-at']);
+
+    expect(headers['nexxus-dead-lettered-from']).toBe('writer');
+    expect(headers['nexxus-dead-lettered-at']).toBe(new Date(at).toISOString());
+    expect(at).toBeGreaterThanOrEqual(before - 1);
+    expect(at).toBeLessThanOrEqual(Date.now());
+    expect(headers['x-death']).toBeUndefined();
+  });
+
+  it('rejects when there is no channel to publish on', async () => {
+    await expect(makeAdapter().deadLetterMessage('writer' as never, { event: 'model_updated' } as never))
+      .rejects.toThrow('Dead-lettering "model_updated" from "writer" failed: no open channel');
+  });
+
+  it('rejects when the broker refuses the message', async () => {
+    const a = makeAdapter();
+
+    await a.connect();
+    h.state.publishOutcome = 'nack';
+
+    await expect(a.deadLetterMessage('writer' as never, { event: 'model_updated' } as never))
+      .rejects.toThrow('Dead-lettering "model_updated" from "writer" failed: message nacked');
+  });
+});
+
 describe('NexxusRabbitMq consume', () => {
   /** A message as amqplib hands it to a consumer. */
   const amqpMessage = (payload: unknown = { hello: 'world' }) => ({

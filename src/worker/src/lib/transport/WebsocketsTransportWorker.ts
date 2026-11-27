@@ -2,7 +2,7 @@ import {
   ConfigCliArgs,
   ConfigEnvVars,
   NexxusQueueName,
-  NexxusTransportDeviceMessagePayload,
+  NexxusTransportConnectionPayload,
   InvalidTokenException,
   TokenExpiredException,
   SessionEndedException
@@ -223,7 +223,7 @@ export class NexxusWebsocketsTransportWorker extends NexxusVolatileTransportWork
   protected sendToConnection(
     deviceId: string,
     connectionId: string,
-    data: NexxusTransportDeviceMessagePayload['data']
+    data: NexxusTransportConnectionPayload
   ): Promise<void> {
     const client = this.registeredClients.get(connectionId);
 
@@ -256,6 +256,8 @@ export class NexxusWebsocketsTransportWorker extends NexxusVolatileTransportWork
       case 'model_created':
       case 'model_updated':
       case 'model_deleted':
+      case 'request_completed':
+      case 'request_failed':
         client.sendMessage(data.event, data);
 
         return Promise.resolve();

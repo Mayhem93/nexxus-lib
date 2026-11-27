@@ -65,7 +65,8 @@ export interface NexxusDbDeleteOptions {
  * What a read or write reports for each id it was asked about: the item, or
  * `null` when it doesn't exist. Every requested id is a key, whether or not the
  * database reports misses itself. Any other per-item failure is thrown as a
- * `NexxusDatabaseItemsFailedException` instead.
+ * `NexxusDatabaseItemsFailedException` instead, which reports the other items
+ * in its `results`.
  */
 export type NexxusDbItemResults<T> = Map<string, T | null>;
 
@@ -112,9 +113,13 @@ export abstract class NexxusDatabaseAdapter<
    * queue consumer can tell a message that will never succeed from one worth
    * retrying.
    *
+   * An item that fails doesn't stop the others: the call goes through for
+   * them, and the exception reports them in `results`.
+   *
    * `createItems` has nothing to miss: it resolves when every item was
-   * written, and throws otherwise. It never replaces a stored item: an id
-   * that is already stored fails, terminal and flagged `alreadyExists`.
+   * written, and throws otherwise. Either way, each app model it wrote has its
+   * version set. It never replaces a stored item: an id that is already stored
+   * fails, terminal and flagged `alreadyExists`.
    */
   public abstract createItems(collection: Array<AnyNexxusModel>): Promise<void>;
   public abstract getItems(options: NexxusDbGetOptions<'application'>): Promise<NexxusDbItemResults<NexxusApplication>>;

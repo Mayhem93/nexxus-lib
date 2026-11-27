@@ -12,8 +12,8 @@ import * as net from 'node:net';
  * Logger                                                              *
  * ------------------------------------------------------------------ */
 export class TestLogger extends NexxusBaseLogger<Record<string, unknown>> {
-  public entries: Array<{ level: string; message: string }> = [];
-  public log(level: string, message: string): void { this.entries.push({ level, message }); }
+  public entries: Array<{ level: string; message: string; attributes?: Record<string, unknown> }> = [];
+  public log(level: string, message: string, attributes?: Record<string, unknown>): void { this.entries.push({ level, message, attributes }); }
   public async getStats(): Promise<Record<string, unknown>> { return { transports: [] }; }
   public has(level: string, re: RegExp): boolean { return this.entries.some(e => e.level === level && re.test(e.message)); }
 }
@@ -42,13 +42,26 @@ export const dbState: {
   missingIds: string[];
   /** Ids already stored: `createItems` refuses them, flagged `alreadyExists`, as the adapter does. */
   existingIds: string[];
+  /**
+   * Items the database fails, by id: `createItems`, `updateItems` and
+   * `deleteItems` throw for them, as the adapter does, after going through for
+   * the others.
+   */
+  itemFailures: Array<{ id: string; reason: string; terminal: boolean }>;
   /** What `getItems` finds, matched by `id`; any other requested id is `null`. */
   stored: any[];
 } = {
   applications: [], aclRoles: {}, connectImpl: null, disconnectImpl: null, searchCalls: [],
   created: [], deleted: [], deleteOptions: [], updateCalls: [], updateResult: [], deleteResult: [], missingIds: [],
-  existingIds: [], stored: [],
+  existingIds: [], itemFailures: [], stored: [],
 };
+
+/** The failures `dbState` holds for these ids, as the adapter reports them. */
+const failuresFor = (ids: string[]) => [
+  ...ids.filter(id => dbState.existingIds.includes(id))
+    .map(id => ({ id, reason: 'version_conflict_engine_exception', terminal: true, alreadyExists: true })),
+  ...dbState.itemFailures.filter(failure => ids.includes(failure.id)),
+];
 
 export class FakeDb extends NexxusDatabaseAdapter<any, NexxusDatabaseAdapterEvents> {
   public async connect(): Promise<void> {
@@ -63,17 +76,21 @@ export class FakeDb extends NexxusDatabaseAdapter<any, NexxusDatabaseAdapterEven
 
   public getBootstrapper(): never { return undefined as never; }
 
-  /** As the adapter does: an id in `existingIds` is already stored, so the whole call is refused. */
+  /**
+   * As the adapter does: an id in `existingIds` is already stored, and one in
+   * `itemFailures` fails; the others are written, and recorded in `created`.
+   */
   public async createItems(collection: any[]): Promise<void> {
-    const existing: string[] = collection.map(item => item.getData().id).filter((id: string) => dbState.existingIds.includes(id));
+    const failures = failuresFor(collection.map(item => item.getData().id));
+    const written = collection.filter(item => !failures.some(failure => failure.id === item.getData().id));
 
-    if (existing.length > 0) {
-      throw new NexxusDatabaseItemsFailedException('createItems', existing.map(id => ({
-        id, reason: 'version_conflict_engine_exception', terminal: true, alreadyExists: true,
-      })));
+    if (written.length > 0) {
+      dbState.created.push(written);
     }
 
-    dbState.created.push(collection);
+    if (failures.length > 0) {
+      throw new NexxusDatabaseItemsFailedException('createItems', failures);
+    }
   }
 
   /** Finds what `stored` holds; every other requested id is reported missing. */
@@ -90,15 +107,14 @@ export class FakeDb extends NexxusDatabaseAdapter<any, NexxusDatabaseAdapterEven
     return [];
   }
 
-  /** As the adapter does: keyed by document id, `null` for one in `missingIds`. */
+  /**
+   * As the adapter does: keyed by document id, `null` for one in `missingIds`;
+   * an id in `itemFailures` fails, and the exception reports the others.
+   */
   public async updateItems(patches: any[], options: any): Promise<any> {
     dbState.updateCalls.push({ patches, options });
 
-    return new Map(patches.map(p => {
-      const id = p.get().metadata.id;
-
-      return [ id, dbState.missingIds.includes(id) ? null : { id, ...dbState.updateResult.find(r => r.id === id) } ];
-    }));
+    return FakeDb.answer('updateItems', patches.map(p => p.get().metadata.id), dbState.updateResult);
   }
 
   /** As `updateItems` does; `deleteResult` is what reading `returnFields` back finds. */
@@ -106,11 +122,21 @@ export class FakeDb extends NexxusDatabaseAdapter<any, NexxusDatabaseAdapterEven
     dbState.deleted.push(collection);
     dbState.deleteOptions.push(options);
 
-    return new Map(collection.map(item => {
-      const id = item.getData().id;
+    return FakeDb.answer('deleteItems', collection.map(item => item.getData().id), dbState.deleteResult);
+  }
 
-      return [ id, dbState.missingIds.includes(id) ? null : { id, ...dbState.deleteResult.find(r => r.id === id) } ];
-    }));
+  /** What an update or delete reports for `ids`, or throws when `itemFailures` names any. */
+  private static answer(operation: string, ids: string[], readBack: any[]): Map<string, any> {
+    const failures = failuresFor(ids);
+    const results = new Map<string, any>(ids
+      .filter(id => !failures.some(failure => failure.id === id))
+      .map(id => [ id, dbState.missingIds.includes(id) ? null : { id, ...readBack.find(r => r.id === id) } ]));
+
+    if (failures.length > 0) {
+      throw new NexxusDatabaseItemsFailedException(operation, failures, results);
+    }
+
+    return results;
   }
   public async countItems(): Promise<number> { return 0; }
   protected buildQuery(): object { return {}; }
@@ -125,12 +151,14 @@ export const mqState: {
   /** Every consumer registered: `deliver` is how a test hands it a message. */
   consumed: Array<{ queue: string; deliver: (delivery: NexxusMessageDelivery) => void }>;
   published: Array<{ queue: string; message: any; metadata?: any }>;
+  /** Messages a worker dead-lettered itself (`deadLetterMessage`), as the broker would get them. */
+  deadLettered: Array<{ queue: string; message: any }>;
   queueExistsResult: boolean;
   createdQueues: string[];
   deletedQueues: string[];
   deleteQueueImpl: (() => Promise<void>) | null;
 } = {
-  connectImpl: null, consumed: [], published: [], queueExistsResult: false,
+  connectImpl: null, consumed: [], published: [], deadLettered: [], queueExistsResult: false,
   createdQueues: [], deletedQueues: [], deleteQueueImpl: null,
 };
 
@@ -164,6 +192,10 @@ export class FakeMq extends NexxusMessageQueueAdapter<any, any, any> {
   /** Publishing goes through the real base; records each message as the broker would get it. */
   protected async doPublish(queueName: any, content: Buffer, metadata?: any): Promise<void> {
     mqState.published.push({ queue: queueName, message: JSON.parse(content.toString()), metadata });
+  }
+
+  protected async doDeadLetter(queueName: any, content: Buffer): Promise<void> {
+    mqState.deadLettered.push({ queue: queueName, message: JSON.parse(content.toString()) });
   }
 
   public async queueExists(): Promise<boolean> {
@@ -266,10 +298,10 @@ export async function makeHarness(appConfigOverrides: Record<string, unknown> = 
   Object.assign(dbState, {
     applications: [], aclRoles: {}, connectImpl: null, disconnectImpl: null, searchCalls: [],
     created: [], deleted: [], deleteOptions: [], updateCalls: [], updateResult: [], deleteResult: [], missingIds: [],
-    existingIds: [], stored: [],
+    existingIds: [], itemFailures: [], stored: [],
   });
   Object.assign(mqState, {
-    connectImpl: null, consumed: [], published: [], queueExistsResult: false,
+    connectImpl: null, consumed: [], published: [], deadLettered: [], queueExistsResult: false,
     createdQueues: [], deletedQueues: [], deleteQueueImpl: null,
   });
 

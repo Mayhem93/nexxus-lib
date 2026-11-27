@@ -32,13 +32,17 @@ export const state: {
   publishOutcome: 'ack',
 };
 
-const makeChannel = () => ({
-  sendToQueue: vi.fn((_queue: string, _content: Buffer, _options: unknown, cb?: (err: Error | null) => void) => {
-    if (state.publishOutcome === 'ack') setImmediate(() => cb?.(null));
-    if (state.publishOutcome === 'nack') setImmediate(() => cb?.(new Error('message nacked')));
+/** How the broker answers a publish, steered by `state.publishOutcome`. */
+const answerPublish = (cb?: (err: Error | null) => void): boolean => {
+  if (state.publishOutcome === 'ack') setImmediate(() => cb?.(null));
+  if (state.publishOutcome === 'nack') setImmediate(() => cb?.(new Error('message nacked')));
 
-    return true;
-  }),
+  return true;
+};
+
+const makeChannel = () => ({
+  sendToQueue: vi.fn((_queue: string, _content: Buffer, _options: unknown, cb?: (err: Error | null) => void) => answerPublish(cb)),
+  publish: vi.fn((_exchange: string, _routingKey: string, _content: Buffer, _options: unknown, cb?: (err: Error | null) => void) => answerPublish(cb)),
   consume: vi.fn(async (queue: string, cb: (msg: any) => void) => {
     state.consumeCb = cb;
     state.consumeQueue = queue;

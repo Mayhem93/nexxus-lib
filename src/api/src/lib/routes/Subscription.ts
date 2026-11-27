@@ -18,6 +18,7 @@ import {
 import { NexxusApiModelParams } from '../ModelParams';
 import { NexxusApiAcl } from '../Acl';
 import { NexxusApiRateLimit } from '../RateLimit';
+import { NexxusApiRequestOrigin } from '../RequestOrigin';
 
 import { NexxusFilterQueryType } from '@mayhem93/nexxus-core-lib';
 import {
@@ -71,9 +72,10 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
   }
 
   private async subscribe(req: SubscribeRequest, res: NexxusApiResponse): Promise<void> {
-    // Non-null: RequiresDeviceMiddleware is wired on this router.
+    // Non-null: RequiresDeviceMiddleware, and RequiredHeadersMiddleware for
+    // `nxx-connection-id`, are wired on this router.
     const deviceId = req.deviceId!;
-    const connectionId = SubscriptionRoute.connectionId(req);
+    const connectionId = NexxusApiRequestOrigin.connectionId(req)!;
 
     const validated = NexxusApiModelParams.validate(req, req.body, req.body.model);
     const { appId, app, model, id, userId, filter } = validated;
@@ -150,9 +152,10 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
   }
 
   private async unsubscribe(req: UnsubscribeRequest, res: NexxusApiResponse): Promise<void> {
-    // Non-null: RequiresDeviceMiddleware is wired on this router.
+    // Non-null: RequiresDeviceMiddleware, and RequiredHeadersMiddleware for
+    // `nxx-connection-id`, are wired on this router.
     const deviceId = req.deviceId!;
-    const connectionId = SubscriptionRoute.connectionId(req);
+    const connectionId = NexxusApiRequestOrigin.connectionId(req)!;
 
     const validated = NexxusApiModelParams.validate(req, req.body, req.body.model);
     const { appId, app, model, id, userId, filter } = validated;
@@ -200,20 +203,5 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
     }
 
     res.status(200).json({ data: { channel: sub.getKey() } });
-  }
-
-  /**
-   * The connection a request is for, from its `nxx-connection-id` header. It is
-   * looked up on the token's own device, so a client can only name its own
-   * device's connections.
-   */
-  private static connectionId(req: NexxusApiRequest): string {
-    const connectionId = req.headers['nxx-connection-id'];
-
-    if (typeof connectionId !== 'string' || !NexxusDevice.isValidConnectionId(connectionId)) {
-      throw new InvalidParametersException('Invalid nxx-connection-id header');
-    }
-
-    return connectionId;
   }
 }

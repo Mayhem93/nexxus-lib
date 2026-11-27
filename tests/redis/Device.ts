@@ -364,6 +364,25 @@ describe('NexxusDevice connections', () => {
     });
   });
 
+  describe('getConnectionTransport', () => {
+    it('answers the queue an open connection is reached through', async () => {
+      await open('c1');
+      await open('c2', 'tq2');
+
+      expect(await NexxusDevice.getConnectionTransport('d1', 'c2')).toBe('tq2');
+    });
+
+    it('answers null for a connection that is closing, missing or can\'t exist, and for a missing device', async () => {
+      await open();
+      entry().closing = true;
+
+      expect(await NexxusDevice.getConnectionTransport('d1', 'c1')).toBeNull();
+      expect(await NexxusDevice.getConnectionTransport('d1', 'c2')).toBeNull();
+      expect(await NexxusDevice.getConnectionTransport('d1', 'a|b')).toBeNull();
+      expect(await NexxusDevice.getConnectionTransport('ghost', 'c1')).toBeNull();
+    });
+  });
+
   describe('addSubscription', () => {
     beforeEach(async () => { await open(); });
 

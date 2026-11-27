@@ -20,13 +20,17 @@ import {
 import { NexxusAuthStrategy } from '../auth';
 import { NexxusApiDeviceRegistration } from '../DeviceRegistration';
 import { NexxusApiRateLimit } from '../RateLimit';
+import { NexxusApiBatch } from '../Batch';
 
 import {
   InvalidJsonPatchException,
   NexxusJsonPatch,
-  NexxusJsonPatchInternal,
   NexxusUser,
   isReservedUserDetailField,
+  type NexxusJsonPatchConstructor,
+  type NexxusJsonPatchMetadata,
+  type NexxusJsonPatchOperation,
+  type NexxusModelDef,
 } from '@mayhem93/nexxus-core-lib';
 
 import type { Router, RequestHandler } from 'express';
@@ -47,7 +51,8 @@ type UserRegisterRequestBody = {
 };
 
 type UserUpdateRequestBody = {
-  patch: Omit<NexxusJsonPatchInternal, 'metadata'>;
+  /** Applied in order, as one write. */
+  patches: Array<NexxusJsonPatchOperation>;
 }
 
 interface UserRegisterRequest extends NexxusApiRequest {
@@ -215,102 +220,97 @@ export default class UserRoute extends NexxusApiBaseRoute {
     });
   }
 
+  /**
+   * Apply the request's `patches` to the user's own record, in order, as one
+   * write that also sets `updatedAt`.
+   */
   private async update(req: UserUpdateRequest, res: NexxusApiResponse): Promise<void> {
-    const patch = req.body.patch;
+    const patches = NexxusApiBatch.list(req.body.patches, 'patches');
 
-    // `path` and `value` are read here, before the NexxusJsonPatch constructor
-    // gets a chance to validate them, so this route has to check them itself —
-    // `{"patch":{}}` used to reach `patch.path.filter` and surface as a 500.
-    if (!patch || typeof patch !== 'object' || !Array.isArray(patch.path) || !Array.isArray(patch.value)) {
-      throw new InvalidParametersException('Invalid or missing patch data');
-    }
+    NexxusApiBatch.checkSize(patches.length, 'patches');
 
     const appId = req.headers['nxx-app-id'] as string;
     // Non-null: AppExistsMiddleware is wired on this router.
     const app = NexxusApi.getStoredApp(appId)!;
     const user = req.user!;
+    const detailSchema = app.getUserDetailSchema(user.userType);
 
-    if (app.getUserDetailSchema(user.userType) === null) {
+    if (detailSchema === null) {
       throw new ServerErrorException('User details schema not found for user type');
     }
 
-    const invalidPaths = patch.path.filter((path: string) => UserRoute.isForbiddenUpdatePath(path));
+    const userSchema = NexxusUser.getModelSchema(detailSchema);
+    const metadata: NexxusJsonPatchMetadata = { appId, id: user.id, type: 'user' };
+    const writes: Array<NexxusJsonPatch> = [];
+
+    for (const [ i, patch ] of patches.entries()) {
+      writes.push(await NexxusApiBatch.at(`patches[${i}]`, () => UserRoute.userPatch(patch, metadata, userSchema)));
+    }
+
+    // Setting a password is what makes local login possible, so an account
+    // without it has to start claiming it.
+    if (!user.authProviders.includes('local') && writes.some(write => write.get().path.includes('password'))) {
+      writes.push(UserRoute.ownPatch({ op: 'append', path: [ 'authProviders' ], value: [ 'local' ] }, metadata, userSchema));
+    }
+
+    writes.push(UserRoute.ownPatch({ op: 'replace', path: [ 'updatedAt' ], value: [ new Date() ] }, metadata, userSchema));
+
+    const stored = (await NexxusApi.database.updateItems(writes)).get(user.id);
+
+    // The token outlived the account.
+    if (!stored) {
+      throw new NotFoundException(`User "${user.id}" no longer exists`);
+    }
+
+    res.status(200).json({ message: 'User updated successfully' });
+  }
+
+  /**
+   * One of the patches a user sends for its own record, as it's written:
+   * checked, with each password in it hashed, and validated against the user
+   * schema.
+   */
+  private static async userPatch(
+    patch: Record<string, unknown>,
+    metadata: NexxusJsonPatchMetadata,
+    schema: NexxusModelDef
+  ): Promise<NexxusJsonPatch> {
+    const { op, path, value } = patch;
+
+    // `path` and `value` are read here, before the NexxusJsonPatch constructor
+    // gets a chance to validate them, so this route has to check them itself.
+    if (!Array.isArray(path) || !Array.isArray(value) || !path.every(entry => typeof entry === 'string')) {
+      throw new InvalidParametersException('Invalid or missing patch data');
+    }
+
+    const invalidPaths = path.filter(entry => UserRoute.isForbiddenUpdatePath(entry));
 
     if (invalidPaths.length > 0) {
       throw new InvalidParametersException(`Invalid patch paths: "${invalidPaths.join(', ')}" cannot be updated`);
     }
 
-    // find if password is being updated and add local auth strategy to array
-    const passwordUpdateIndex = req.body.patch.path.findIndex(p => p === 'password');
-    let authProvidersPatch: NexxusJsonPatch | undefined;
+    // The value is hashed whole, so only `replace` makes sense: appending one
+    // hash to another would leave a password nothing signs in with.
+    const passwordAt = path.flatMap((entry, i) => entry === 'password' ? [ i ] : []);
 
-    if (passwordUpdateIndex !== -1) {
-      // The value is hashed whole, so only `replace` makes sense: appending one
-      // hash to another would leave a password nothing signs in with.
-      if (patch.op !== 'replace' || typeof patch.value[passwordUpdateIndex] !== 'string' || !patch.value[passwordUpdateIndex]) {
-        throw new InvalidParametersException('"password" can only be replaced, with a non-empty string');
-      }
+    if (passwordAt.some(i => op !== 'replace' || typeof value[i] !== 'string' || !value[i])) {
+      throw new InvalidParametersException('"password" can only be replaced, with a non-empty string');
+    }
 
-      patch.value[passwordUpdateIndex] = await NexxusAuthStrategy.hashPassword(patch.value[passwordUpdateIndex]);
+    const written = [ ...value ];
 
-      if (!req.user!.authProviders.includes('local')) {
-        authProvidersPatch = new NexxusJsonPatch({
-          op: 'append',
-          path: ['authProviders'],
-          value: ['local'],
-          metadata: {
-            appId,
-            id: req.user!.id,
-            type: 'user'
-          }
-        });
-      }
+    for (const i of passwordAt) {
+      written[i] = await NexxusAuthStrategy.hashPassword(value[i] as string);
     }
 
     // Constructed inside the `try`: the constructor rejects a malformed patch (an
     // unknown `op`, `path` and `value` of different lengths), and that is a 400.
     try {
-      const patches = [];
-      const jsonPatch = new NexxusJsonPatch({
-        ...req.body.patch,
-        metadata: {
-          appId,
-          id: req.user!.id,
-          type: 'user'
-        }
-      });
-      const updatedAtPatch = new NexxusJsonPatch({
-        op: 'replace',
-        path: ['updatedAt'],
-        value: [ new Date() ],
-        metadata: {
-          appId,
-          id: req.user!.id,
-          type: 'user'
-        }
-      });
+      const jsonPatch = new NexxusJsonPatch({ op, path, value: written, metadata } as NexxusJsonPatchConstructor);
 
-      patches.push(jsonPatch);
-      patches.push(updatedAtPatch);
+      jsonPatch.validate(schema);
 
-      const userSchema = NexxusUser.getModelSchema(app.getUserDetailSchema(user.userType));
-
-      if (authProvidersPatch) {
-        authProvidersPatch.validate(userSchema);
-        patches.push(authProvidersPatch);
-      }
-
-      jsonPatch.validate(userSchema);
-      updatedAtPatch.validate(userSchema);
-
-      const stored = (await NexxusApi.database.updateItems(patches)).get(user.id);
-
-      // The token outlived the account.
-      if (!stored) {
-        throw new NotFoundException(`User "${user.id}" no longer exists`);
-      }
-
-      res.status(200).json({ message: 'User updated successfully' });
+      return jsonPatch;
     } catch (e) {
       if (e instanceof InvalidJsonPatchException) {
         throw new InvalidParametersException(`Invalid JSON Patch: ${e.message}`);
@@ -318,5 +318,18 @@ export default class UserRoute extends NexxusApiBaseRoute {
 
       throw e;
     }
+  }
+
+  /** A patch Nexxus writes along with the user's, validated against the user schema. */
+  private static ownPatch(
+    patch: NexxusJsonPatchOperation,
+    metadata: NexxusJsonPatchMetadata,
+    schema: NexxusModelDef
+  ): NexxusJsonPatch {
+    const jsonPatch = new NexxusJsonPatch({ ...patch, metadata });
+
+    jsonPatch.validate(schema);
+
+    return jsonPatch;
   }
 }

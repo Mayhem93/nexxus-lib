@@ -24,6 +24,12 @@
       "maximum": 1048576,
       "default": 65536
     },
+    "maxBatchSize": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 100,
+      "default": 20
+    },
     "trustProxy": {
       "type": "integer",
       "minimum": 0,

@@ -29,6 +29,14 @@ describe('NexxusDatabaseItemsFailedException', () => {
     expect(new NexxusDatabaseItemsFailedException('createItems', [ refused, busy ]).terminal).toBe(false);
   });
 
+  it('reports the items that did not fail in results, which are empty unless given', () => {
+    const failure = { id: 'r1', reason: 'mapper_parsing_exception', terminal: true };
+    const results = new Map<string, unknown>([ [ 'r2', { id: 'r2', version: 3 } ], [ 'r3', null ] ]);
+
+    expect(new NexxusDatabaseItemsFailedException('updateItems', [ failure ], results).results).toBe(results);
+    expect(new NexxusDatabaseItemsFailedException('createItems', [ failure ]).results).toEqual(new Map());
+  });
+
   it('is alreadyExists only when every failure is an id that is already stored', () => {
     const stored = { id: 'r1', reason: 'version_conflict_engine_exception', terminal: true, alreadyExists: true };
     const refused = { id: 'r2', reason: 'mapper_parsing_exception', terminal: true };

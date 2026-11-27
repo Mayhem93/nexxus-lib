@@ -3,21 +3,30 @@ import {
   ConfigEnvVars,
   NexxusQueueName,
   NexxusTransportManagerPayload,
-  NexxusModelCreatedPayload,
+  NexxusTransportManagerModelCreatedPayload,
   NexxusTransportManagerModelUpdatedPayload,
   NexxusTransportManagerModelDeletedPayload,
   NexxusTransportDeviceMessagePayload,
+  NexxusTransportModelEventPayload,
+  NexxusTransportModelCreatedPayload,
+  NexxusTransportModelUpdatedPayload,
+  NexxusTransportModelDeletedPayload,
   NexxusTransportRecipient,
+  NexxusRequestFailedPayload,
+  NexxusRequestFailure,
+  NexxusRequestOrigin,
   NexxusBaseQueuePayload,
   NexxusFilterQuery,
+  NexxusFilterQueryType,
   INexxusAppModel,
   NexxusModelDef,
 } from '@mayhem93/nexxus-core-lib';
-import { NexxusQueueMessage } from '@mayhem93/nexxus-message-queue-lib';
+import { NexxusQueueMessage, NexxusDeadLetterCause } from '@mayhem93/nexxus-message-queue-lib';
 import {
   NexxusBaseSubscriptionChannel,
   NexxusRedisSubscription,
-  NexxusDeviceTransportString
+  NexxusDeviceTransportString,
+  NexxusDevice
 } from '@mayhem93/nexxus-redis';
 
 import {
@@ -47,12 +56,33 @@ type NexxusTransportManagerWorkerEvents = NexxusBaseWorkerEvents & {
 
 type NexxusTransportManagerWorkerStats = NexxusBaseWorkerStats & {}
 
+/** A model message, as the Writer passes it on, or as the API sends a transient model's records. */
+type NexxusModelChangesPayload =
+  | NexxusTransportManagerModelCreatedPayload
+  | NexxusTransportManagerModelUpdatedPayload
+  | NexxusTransportManagerModelDeletedPayload;
+
 /**
- * One fan-out message's worth of recipients: every connection that matched the
- * exact same set of channels, and therefore shares a single transport payload.
+ * One change of a message, as the fan-out sees it: the channel it's on, what
+ * filtered subscriptions are tested against, and the event its subscribers
+ * get, given the channels they matched.
+ */
+type NexxusFanOutChange = {
+  channel: NexxusBaseSubscriptionChannel;
+  filterTarget: Partial<INexxusAppModel>;
+  event: (channels: string[]) => NexxusTransportModelEventPayload;
+};
+
+/** A change a connection gets: its place in the message, and the channels it matched on, sorted. */
+type NexxusFanOutMatch = { change: number; channels: string[] };
+
+/**
+ * One fan-out message's worth of recipients: every connection that gets
+ * exactly the same changes, on the same channels, and therefore shares a
+ * single transport payload.
  */
 type NexxusFanOutGroup = {
-  channels: string[];
+  matches: NexxusFanOutMatch[];
   recipients: NexxusTransportRecipient[];
 };
 
@@ -60,6 +90,21 @@ type NexxusFanOutGroup = {
 type NexxusFanOutMessage = {
   transport: string;
   payload: NexxusTransportDeviceMessagePayload;
+};
+
+/**
+ * What one message's fan-out has read from Redis, kept for the rest of it: the
+ * changes of a message share their model type's channel, often an owner's.
+ */
+type NexxusFanOutLookups = {
+  /** The scopes with subscribers, by `appId|model`. */
+  activeScopes: Map<string, Promise<Set<string>>>;
+  /** A channel's subscribed connections, by channel key, filtered channels included. */
+  devices: Map<string, Promise<Set<NexxusDeviceTransportString>>>;
+  /** A channel's stored filters, by its channel key. */
+  filters: Map<string, Promise<Record<string, NexxusFilterQueryType>>>;
+  /** A stored filter compiled, by its filtered channel's key; `null` for one that no longer compiles. */
+  compiled: Map<string, NexxusFilterQuery | null>;
 };
 
 export class NexxusTransportManagerWorker extends NexxusBaseWorker<
@@ -75,6 +120,9 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
   protected static envVars: ConfigEnvVars = [];
   protected static schemaPath: string = path.join(__dirname, '../../src/schemas/transport-manager-worker.schema.json');
 
+  /** What a client is told when subscribers couldn't be told about its changes. */
+  private static readonly NOT_NOTIFIED_MESSAGE = 'Subscribers could not be told about the change.';
+
   constructor(services: NexxusWorkerServices) {
     super(services);
   }
@@ -83,36 +131,29 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
     NexxusTransportManagerWorker.logger.debug('Processing message', { payload: msg.payload }, NexxusTransportManagerWorker.loggerLabel);
 
     const payload = msg.payload;
+    const origin = NexxusRequestOrigin.parse(payload.origin);
 
     switch (payload.event) {
       case 'model_created': {
-        await this.handleModelCreated(payload.data);
-
-        NexxusTransportManagerWorker.logger.debug('Processing model created',
-          { id: payload.data.id, appId: payload.data.appId, type: payload.data.type },
-          NexxusTransportManagerWorker.loggerLabel
-        );
+        await this.handleModelCreated(payload, origin);
 
         break;
       }
 
       case 'model_updated': {
-        await this.handleModelUpdated(payload.data);
-
-        NexxusTransportManagerWorker.logger.debug('Processing model update',
-          { id: payload.data[0].metadata.id, appId: payload.data[0].metadata.appId, type: payload.data[0].metadata.type },
-          NexxusTransportManagerWorker.loggerLabel
-        );
+        await this.handleModelUpdated(payload, origin);
 
         break;
       }
 
       case 'model_deleted': {
-        await this.handleModelDeleted(payload.data);
+        await this.handleModelDeleted(payload, origin);
 
-        NexxusTransportManagerWorker.logger.debug('Processing model delete',
-          { id: payload.data.id, appId: payload.data.appId, type: payload.data.type }, NexxusTransportManagerWorker.loggerLabel
-        );
+        break;
+      }
+
+      case 'request_failed': {
+        await this.handleRequestFailed(payload, origin);
 
         break;
       }
@@ -123,180 +164,270 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
     }
   }
 
-  private async handleModelCreated(data: NexxusModelCreatedPayload['data']): Promise<void> {
-    const deviceToChannelsMap = await this.getDevicesFromGeneratedChannels({
-      appId: data.appId,
-      userId: data.userId,
-      model: data.type,
-      modelId: data.id
-    }, [ data ]);
+  /**
+   * Tell the connection that sent a request that subscribers weren't told about
+   * its changes: `not_notified`, for the items the message names, or for the
+   * whole request when it names none. Nothing is sent for a `request_failed`
+   * that was dead-lettered.
+   */
+  protected async onDeadLetter(
+    message: NexxusQueueMessage<NexxusTransportManagerPayload>,
+    _error: unknown,
+    _cause: NexxusDeadLetterCause
+  ): Promise<void> {
+    const payload = message.payload;
 
-    const messages: NexxusFanOutMessage[] = [];
-
-    for (const [transport, groups] of this.groupDevicesForFanOut(deviceToChannelsMap).entries()) {
-      let connectionCount = 0;
-
-      for (const { channels, recipients } of groups) {
-        connectionCount += recipients.length;
-
-        messages.push({ transport, payload: {
-          event: 'device_message',
-          recipients,
-          data: {
-            event: 'model_created',
-            model: data,
-            metadata: {
-              channels
-            }
-          }
-        } });
-      }
-
-      NexxusTransportManagerWorker.logger.info(
-        `Notifying ${connectionCount} connection(s) about new model with ID: "${data.id}" via transport: "${transport}" ` +
-        `in ${groups.length} message(s)`,
-        {
-          appId: data.appId,
-          modelId: data.id,
-          modelType: data.type,
-          transport,
-          connectionCount,
-          messageCount: groups.length
-        },
-        NexxusTransportManagerWorker.loggerLabel
-      );
+    if (payload.event === 'request_failed') {
+      return;
     }
 
-    await this.publishFanOut(messages);
-  }
+    const origin = NexxusRequestOrigin.parse(payload.origin);
 
-  private async handleModelUpdated(data: NexxusTransportManagerModelUpdatedPayload['data']): Promise<void> {
-    const channel = {
-      appId: data[0].metadata.appId!,
-      userId: data[0].metadata.userId,
-      model: data[0].metadata.type,
-      modelId: data[0].metadata.id
-    };
+    if (!origin) {
+      return;
+    }
 
-    // All patches in a single model_updated event target the same model, so the
-    // identity is constant across them.
-    const identity = {
-      id: data[0].metadata.id,
-      type: data[0].metadata.type,
-      appId: data[0].metadata.appId!,
-      userId: data[0].metadata.userId
-    };
-
-    // Get map of devices -> matching channel keys. Updates match filters
-    // against each patch's post-update partial model, with the identity merged
-    // in — the partial doesn't repeat it.
-    const deviceToChannelsMap = await this.getDevicesFromGeneratedChannels(
-      channel,
-      data.map(patch => ({ ...patch.metadata.partialModel, ...identity }))
+    NexxusTransportManagerWorker.logger.info(
+      `Request "${origin.requestId}" failed: not_notified`,
+      { requestId: origin.requestId, reason: 'not_notified' },
+      NexxusTransportManagerWorker.loggerLabel
     );
 
-    // Identity and patch ops are constant across devices — compute once, reuse
-    // per recipient. The post-update `version` comes from the writer's partial
-    // (populated by the adapter on the bulk update) — every patch in this batch
-    // shares it.
-    const modelIdentity = {
-      ...identity,
-      version: data[0].metadata.partialModel.version,
-    };
-    const patches = data.map(patch => ({
-      op: patch.op,
-      path: patch.path,
-      value: patch.value,
-    }));
+    const transport = await this.originTransport(origin);
 
-    const messages: NexxusFanOutMessage[] = [];
-
-    for (const [transport, groups] of this.groupDevicesForFanOut(deviceToChannelsMap).entries()) {
-      let connectionCount = 0;
-
-      for (const { channels, recipients } of groups) {
-        connectionCount += recipients.length;
-
-        messages.push({ transport, payload: {
-          event: 'device_message',
-          recipients,
-          data: {
-            event: 'model_updated',
-            model: modelIdentity,
-            patches,
-            metadata: { channels },
-          }
-        } });
-      }
-
-      NexxusTransportManagerWorker.logger.info(
-        `Notified ${connectionCount} connection(s) about update to model ID: "${data[0].metadata.id}" via transport: "${transport}" ` +
-        `in ${groups.length} message(s)`,
-        {
-          appId: data[0].metadata.appId,
-          modelId: data[0].metadata.id,
-          modelType: data[0].metadata.type,
-          transport,
-          connectionCount,
-          messageCount: groups.length
-        },
-        NexxusTransportManagerWorker.loggerLabel
-      );
+    if (transport === null) {
+      return;
     }
 
-    await this.publishFanOut(messages);
+    const notNotified = NexxusTransportManagerWorker.NOT_NOTIFIED_MESSAGE;
+    const failure: NexxusRequestFailure = Array.isArray(payload.items)
+      ? { items: payload.items.map(index => ({ index, reason: 'not_notified' as const, message: notNotified })) }
+      : { reason: 'not_notified', message: notNotified };
+
+    await this.publish(transport, { event: 'request_failed', origin: origin.toString(), ...failure });
   }
 
-  private async handleModelDeleted(data: NexxusTransportManagerModelDeletedPayload['data']): Promise<void> {
-    // What subscribers are told: the identity, nothing more.
-    const model = { id: data.id, type: data.type, appId: data.appId, userId: data.userId };
+  /**
+   * Pass a request's failure, sent by the Writer, on to the transport holding
+   * the connection that sent the request. Nothing is sent when that connection
+   * is gone. A failed publish fails the message, so it's retried.
+   */
+  private async handleRequestFailed(payload: NexxusRequestFailedPayload, origin: NexxusRequestOrigin | null): Promise<void> {
+    if (!origin?.connection) {
+      NexxusTransportManagerWorker.logger.warn(
+        `Dropped a request_failed with no connection to tell, from origin "${payload.origin}"`,
+        NexxusTransportManagerWorker.loggerLabel
+      );
 
-    // Filters are tested against the record as it was just before the delete:
-    // its identity plus the filterable fields the Writer read back.
-    const deviceToChannelsMap = await this.getDevicesFromGeneratedChannels({
-      appId: data.appId,
-      userId: data.userId,
-      model: data.type,
-      modelId: data.id
-    }, [ { ...data.partialModel, ...model } ]);
+      return;
+    }
+
+    const transport = await this.originTransport(origin);
+
+    if (transport === null) {
+      return;
+    }
+
+    const reasons = payload.items ? [ ...new Set(payload.items.map(item => item.reason)) ] : [ payload.reason ];
+
+    NexxusTransportManagerWorker.logger.info(
+      `Telling the connection that sent request "${origin.requestId}" it failed: ${reasons.join(', ')}`,
+      { requestId: origin.requestId, reasons, transport },
+      NexxusTransportManagerWorker.loggerLabel
+    );
+
+    await NexxusBaseWorker.messageQueue.publishMessage(transport, payload);
+  }
+
+  /** Tell subscribers about new records. Filters are tested against the records themselves. */
+  private async handleModelCreated(payload: NexxusTransportManagerModelCreatedPayload, origin: NexxusRequestOrigin | null): Promise<void> {
+    await this.fanOut(payload, origin, payload.data.map(record => ({
+      channel: NexxusTransportManagerWorker.channelOf(record),
+      filterTarget: record,
+      event: (channels: string[]): NexxusTransportModelCreatedPayload => ({
+        event: 'model_created',
+        model: record,
+        metadata: { channels }
+      })
+    })));
+  }
+
+  /**
+   * Tell subscribers about updated records. Filters are tested against each
+   * record as it is after the update: what the Writer read back, with its
+   * identity merged in.
+   */
+  private async handleModelUpdated(payload: NexxusTransportManagerModelUpdatedPayload, origin: NexxusRequestOrigin | null): Promise<void> {
+    await this.fanOut(payload, origin, payload.data.map(record => {
+      const identity = { id: record.id, type: record.type, appId: record.appId, userId: record.userId };
+
+      return {
+        channel: NexxusTransportManagerWorker.channelOf(record),
+        filterTarget: { ...record.partialModel, ...identity },
+        event: (channels: string[]): NexxusTransportModelUpdatedPayload => ({
+          event: 'model_updated',
+          model: { ...identity, version: record.version },
+          patches: record.patches,
+          metadata: { channels }
+        })
+      };
+    }));
+  }
+
+  /**
+   * Tell subscribers about deleted records: the identity, nothing more. Filters
+   * are tested against each record as it was just before the delete: its
+   * identity plus the filterable fields the Writer read back.
+   */
+  private async handleModelDeleted(payload: NexxusTransportManagerModelDeletedPayload, origin: NexxusRequestOrigin | null): Promise<void> {
+    await this.fanOut(payload, origin, payload.data.map(record => {
+      const model = { id: record.id, type: record.type, appId: record.appId, userId: record.userId };
+
+      return {
+        channel: NexxusTransportManagerWorker.channelOf(record),
+        filterTarget: { ...record.partialModel, ...model },
+        event: (channels: string[]): NexxusTransportModelDeletedPayload => ({
+          event: 'model_deleted',
+          model,
+          metadata: { channels }
+        })
+      };
+    }));
+  }
+
+  /**
+   * Tell every connection subscribed to any of a message's changes, with one
+   * `device_message` per connection holding all of its events, in the
+   * request's order; connections that get exactly the same events share one.
+   * The message for the connection that sent the request, which tells it the
+   * request succeeded, is published once the others are (see
+   * `takeSenderMessage`).
+   */
+  private async fanOut(
+    payload: NexxusModelChangesPayload,
+    origin: NexxusRequestOrigin | null,
+    changes: NexxusFanOutChange[]
+  ): Promise<void> {
+    const lookups: NexxusFanOutLookups = { activeScopes: new Map(), devices: new Map(), filters: new Map(), compiled: new Map() };
+    const routes = new Map<NexxusDeviceTransportString, NexxusFanOutMatch[]>();
+
+    for (const [ change, { channel, filterTarget } ] of changes.entries()) {
+      const matched = await this.getDevicesFromGeneratedChannels(channel, filterTarget, lookups);
+
+      for (const [ route, channelKeys ] of matched.entries()) {
+        routes.set(route, [ ...(routes.get(route) ?? []), { change, channels: Array.from(channelKeys).sort() } ]);
+      }
+    }
 
     const messages: NexxusFanOutMessage[] = [];
 
-    for (const [transport, groups] of this.groupDevicesForFanOut(deviceToChannelsMap).entries()) {
+    for (const [ transport, groups ] of NexxusTransportManagerWorker.groupRoutesForFanOut(routes).entries()) {
       let connectionCount = 0;
+      const changesReached = new Set<number>();
 
-      for (const { channels, recipients } of groups) {
+      for (const { matches, recipients } of groups) {
         connectionCount += recipients.length;
 
-        messages.push({ transport, payload: {
-          event: 'device_message',
-          recipients,
-          data: {
-            event: 'model_deleted',
-            model,
-            metadata: {
-              channels
-            }
+        for (const { change } of matches) {
+          changesReached.add(change);
+        }
+
+        messages.push({
+          transport,
+          payload: {
+            event: 'device_message',
+            recipients,
+            events: matches.map(({ change, channels }) => changes[change]!.event(channels))
           }
-        } });
+        });
       }
 
       NexxusTransportManagerWorker.logger.info(
-        `Notifying ${connectionCount} connection(s) about deleted model with ID: "${data.id}" via transport: "${transport}" ` +
+        `Notifying ${connectionCount} connection(s) about ${changesReached.size} change(s) via transport: "${transport}" ` +
         `in ${groups.length} message(s)`,
         {
-          appId: data.appId,
-          modelId: data.id,
-          modelType: data.type,
+          appId: changes[0]?.channel.appId,
+          event: payload.event,
           transport,
           connectionCount,
-          messageCount: groups.length
+          changeCount: changesReached.size,
+          messageCount: groups.length,
+          requestId: origin?.requestId
         },
         NexxusTransportManagerWorker.loggerLabel
       );
     }
 
+    const senderMessage = await this.takeSenderMessage(messages, origin, payload.items);
+
     await this.publishFanOut(messages);
+
+    if (senderMessage) {
+      await this.publishFanOut([ senderMessage ]);
+    }
+  }
+
+  /**
+   * Take the message that reaches the connection that sent the request out of
+   * `messages`, marked with the request's `origin`, and `items` when given, so
+   * its transport tells the connection the request succeeded, after its
+   * events. When none reaches it, it's a message with no recipients and no
+   * events, for that connection's transport. Null for a request that came
+   * without a connection, or whose connection is gone.
+   */
+  private async takeSenderMessage(
+    messages: NexxusFanOutMessage[],
+    origin: NexxusRequestOrigin | null,
+    items: Array<number> | undefined
+  ): Promise<NexxusFanOutMessage | null> {
+    const sender = origin?.connection;
+
+    if (!origin || !sender) {
+      return null;
+    }
+
+    const marks = { origin: origin.toString(), ...(items ? { items } : {}) };
+    const reaching = messages.findIndex(({ payload }) => payload.recipients.some(recipient =>
+      recipient.deviceId === sender.deviceId && recipient.connectionId === sender.connectionId
+    ));
+
+    if (reaching !== -1) {
+      const [ message ] = messages.splice(reaching, 1);
+
+      return { transport: message!.transport, payload: { ...message!.payload, ...marks } };
+    }
+
+    const transport = await this.originTransport(origin);
+
+    if (transport === null) {
+      return null;
+    }
+
+    return { transport, payload: { event: 'device_message', recipients: [], events: [], ...marks } };
+  }
+
+  /**
+   * The transport queue of the connection that sent a request. Null when the
+   * request came without one, or the connection is gone or closing.
+   */
+  private async originTransport(origin: NexxusRequestOrigin): Promise<string | null> {
+    const sender = origin.connection;
+
+    if (!sender) {
+      return null;
+    }
+
+    const transport = await NexxusDevice.getConnectionTransport(sender.deviceId, sender.connectionId);
+
+    if (transport === null) {
+      NexxusTransportManagerWorker.logger.debug(
+        `Connection "${sender.connectionId}" of device "${sender.deviceId}" is gone; it isn't told how request "${origin.requestId}" ended`,
+        { requestId: origin.requestId, deviceId: sender.deviceId, connectionId: sender.connectionId },
+        NexxusTransportManagerWorker.loggerLabel
+      );
+    }
+
+    return transport;
   }
 
   /**
@@ -321,31 +452,35 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
     }
   }
 
+  /** The channel a record's changes are on. */
+  private static channelOf(record: { id?: string; type: string; appId: string; userId?: string }): NexxusBaseSubscriptionChannel {
+    return { appId: record.appId, userId: record.userId, model: record.type, modelId: record.id };
+  }
+
   /**
-   * Batches the flat route→channels map into as few transport messages as
-   * possible: one per (transport, distinct channel set).
+   * Batches the connections into as few transport messages as possible: one
+   * per (transport, distinct set of changes on distinct channels).
    *
    * A `device_message` carries `recipients` as an array precisely so a single
-   * publish can serve many connections, but its `metadata.channels` is shared
-   * by every recipient in that message — clients use it to correlate the event
-   * with their local subscription containers, so connections that matched on
-   * different channels cannot be merged into the same message. Connections that
-   * matched the *same* channels can, which is the common case: most recipients
-   * come from the same unfiltered channel, so a fan-out to N connections
-   * collapses to a handful of messages instead of N.
+   * publish can serve many connections, but each event's `metadata.channels`
+   * is shared by every recipient in that message — clients use it to
+   * correlate the event with their local subscription containers — so
+   * connections that matched different changes, or a change on different
+   * channels, cannot be merged into the same message. Connections that
+   * matched the same can, which is the common case: most recipients come from
+   * the same unfiltered channels, so a fan-out to N connections collapses to a
+   * handful of messages instead of N.
    */
-  private groupDevicesForFanOut(
-    deviceToChannelsMap: Map<NexxusDeviceTransportString, Set<string>>
+  private static groupRoutesForFanOut(
+    routes: Map<NexxusDeviceTransportString, NexxusFanOutMatch[]>
   ): Map<NexxusQueueName, NexxusFanOutGroup[]> {
     const transportToGroups = new Map<NexxusQueueName, Map<string, NexxusFanOutGroup>>();
 
-    for (const [route, channelKeys] of deviceToChannelsMap.entries()) {
-      const [deviceId, transport, connectionId] = route.split('|') as [string, NexxusQueueName, string];
-      // Sorted so two devices that matched the same channels in a different
-      // order still land in the same group. Channel keys are colon-delimited
-      // and never contain a newline, so it's a collision-free separator.
-      const channels = Array.from(channelKeys).sort();
-      const signature = channels.join('\n');
+    for (const [ route, matches ] of routes.entries()) {
+      const [ deviceId, transport, connectionId ] = route.split('|') as [ string, NexxusQueueName, string ];
+      // Changes come in the message's order and each one's channels sorted, so
+      // two connections that matched the same get the same signature.
+      const signature = JSON.stringify(matches);
 
       let groups = transportToGroups.get(transport);
 
@@ -359,28 +494,39 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
       if (existing) {
         existing.recipients.push({ deviceId, connectionId });
       } else {
-        groups.set(signature, { channels, recipients: [ { deviceId, connectionId } ] });
+        groups.set(signature, { matches, recipients: [ { deviceId, connectionId } ] });
       }
     }
 
     return new Map(
-      Array.from(transportToGroups.entries()).map(([transport, groups]) => [transport, Array.from(groups.values())])
+      Array.from(transportToGroups.entries()).map(([ transport, groups ]) => [ transport, Array.from(groups.values()) ])
     );
+  }
+
+  /** What `cache` holds under `key`, read with `read` the first time it's asked for. */
+  private static cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> {
+    let value = cache.get(key);
+
+    if (!value) {
+      value = read();
+      cache.set(key, value);
+    }
+
+    return value;
   }
 
   /**
    * Resolves every device that should hear about a change on `channel`, mapped
-   * to the channel keys it matched on.
+   * to the channel keys it matched on. `filterTarget` is what filtered
+   * subscriptions are tested against (see the `handleModel*` callers).
    *
-   * `filterTargets` are the model-shaped objects filtered subscriptions get
-   * tested against (empty for events that carry none). Callers normalize each
-   * event's shape: creates pass the new model, updates the per-patch
-   * post-update partial model, deletes the identity and filterable fields as
-   * they were before the delete.
+   * Every Redis read goes through `lookups`, so the changes of one message
+   * read each channel once.
    */
   private async getDevicesFromGeneratedChannels(
     channel: NexxusBaseSubscriptionChannel,
-    filterTargets: Array<Partial<INexxusAppModel>> = []
+    filterTarget: Partial<INexxusAppModel>,
+    lookups: NexxusFanOutLookups
   ): Promise<Map<NexxusDeviceTransportString, Set<string>>> {
     const deviceToChannelsMap = new Map<NexxusDeviceTransportString, Set<string>>();
 
@@ -403,12 +549,16 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
     let appModelSchema: NexxusModelDef | undefined;
     const getAppModelSchema = (): NexxusModelDef => appModelSchema ??= app.getAppModelSchema(channel.model);
 
-    // Fetch the scope registry ONCE per event. This tells us which
-    // (modelId/userId) combinations have any subscriber at all — patterns
-    // not present here are skipped entirely instead of doing a speculative
-    // Redis lookup that would (a) almost always miss and (b) bloat Redis's
-    // client-tracking table with forever-stale entries.
-    const activeScopes = await NexxusRedisSubscription.getActiveScopes(channel.appId, channel.model);
+    // The scope registry tells which (modelId/userId) combinations have any
+    // subscriber at all — patterns not present here are skipped entirely
+    // instead of doing a speculative Redis lookup that would (a) almost always
+    // miss and (b) bloat Redis's client-tracking table with forever-stale
+    // entries.
+    const activeScopes = await NexxusTransportManagerWorker.cached(
+      lookups.activeScopes,
+      `${channel.appId}|${channel.model}`,
+      () => NexxusRedisSubscription.getActiveScopes(channel.appId, channel.model)
+    );
 
     if (activeScopes.size === 0) {
       // Nobody subscribed to this (appId, model) at any scope. Done.
@@ -428,7 +578,11 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
       // Get devices from unfiltered subscription
       const unfilteredSub = new NexxusRedisSubscription(channelPattern);
       const unfilteredChannelKey = unfilteredSub.getKey();
-      const unfilteredDevices = await unfilteredSub.getAllDevices();
+      const unfilteredDevices = await NexxusTransportManagerWorker.cached(
+        lookups.devices,
+        unfilteredChannelKey,
+        () => unfilteredSub.getAllDevices()
+      );
 
       // Add unfiltered channel to each device
       for (const deviceId of unfilteredDevices) {
@@ -441,30 +595,28 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
       if (unfilteredDevices.size > 0) {
         NexxusTransportManagerWorker.logger.debug(
           `Found ${unfilteredDevices.size} devices for unfiltered channel: ${unfilteredChannelKey}`,
-          {
-            channel: channelPattern,
-            size: unfilteredDevices.size,
-            changesCount: filterTargets.length
-          },
+          { channel: channelPattern, size: unfilteredDevices.size },
           NexxusTransportManagerWorker.loggerLabel
         );
       }
 
-      // Filtered subscriptions match only when there's an object to test the
-      // filter against. Creates/updates/deletes all supply one (see callers);
-      // `filterTargets` is empty only for events that carry none.
-      if (filterTargets.length > 0) {
-        const filters = await NexxusRedisSubscription.getAllFilters(channelPattern);
+      const filters = await NexxusTransportManagerWorker.cached(
+        lookups.filters,
+        unfilteredChannelKey,
+        () => NexxusRedisSubscription.getAllFilters(channelPattern)
+      );
 
-        // For each filter, test if ANY change matches
-        for (const [filterId, filterQuery] of Object.entries(filters)) {
-          let filter: NexxusFilterQuery;
+      // For each filter, test if the change matches
+      for (const [ filterId, filterQuery ] of Object.entries(filters)) {
+        const filteredSub = new NexxusRedisSubscription(channelPattern, filterId);
+        const filteredChannelKey = filteredSub.getKey();
 
+        if (!lookups.compiled.has(filteredChannelKey)) {
           // A stored filter that no longer compiles — a schema change removed a
           // field it names, say — is skipped. Failing the message for it would
           // keep the change from every other subscriber.
           try {
-            filter = new NexxusFilterQuery(filterQuery, getAppModelSchema());
+            lookups.compiled.set(filteredChannelKey, new NexxusFilterQuery(filterQuery, getAppModelSchema()));
           } catch (e) {
             NexxusTransportManagerWorker.logger.warn(
               `Skipping stored filter "${filterId}" on channel ${JSON.stringify(channelPattern)}: ${(e as Error).message}`,
@@ -472,46 +624,43 @@ export class NexxusTransportManagerWorker extends NexxusBaseWorker<
               NexxusTransportManagerWorker.loggerLabel
             );
 
-            continue;
+            lookups.compiled.set(filteredChannelKey, null);
           }
+        }
 
-          const matchesFilter = filterTargets.some(change => filter.test(change));
+        const filter = lookups.compiled.get(filteredChannelKey);
 
-          if (matchesFilter) {
-            const filteredSub = new NexxusRedisSubscription(channelPattern, filterId);
-            const filteredChannelKey = filteredSub.getKey();
-            const filteredDevices = await filteredSub.getAllDevices();
+        if (!filter || !filter.test(filterTarget)) {
+          continue;
+        }
 
-            // Add filtered channel to each device
-            for (const deviceId of filteredDevices) {
-              if (!deviceToChannelsMap.has(deviceId)) {
-                deviceToChannelsMap.set(deviceId, new Set());
-              }
-              deviceToChannelsMap.get(deviceId)!.add(filteredChannelKey);
-            }
+        const filteredDevices = await NexxusTransportManagerWorker.cached(
+          lookups.devices,
+          filteredChannelKey,
+          () => filteredSub.getAllDevices()
+        );
 
-            if (filteredDevices.size > 0) {
-              NexxusTransportManagerWorker.logger.debug(
-                `Found ${filteredDevices.size} devices for filtered channel: ${filteredChannelKey}`,
-                {
-                  channel: channelPattern,
-                  size: filteredDevices.size,
-                  changesCount: filterTargets.length
-                },
-                NexxusTransportManagerWorker.loggerLabel
-              );
-            }
+        // Add filtered channel to each device
+        for (const deviceId of filteredDevices) {
+          if (!deviceToChannelsMap.has(deviceId)) {
+            deviceToChannelsMap.set(deviceId, new Set());
           }
+          deviceToChannelsMap.get(deviceId)!.add(filteredChannelKey);
+        }
+
+        if (filteredDevices.size > 0) {
+          NexxusTransportManagerWorker.logger.debug(
+            `Found ${filteredDevices.size} devices for filtered channel: ${filteredChannelKey}`,
+            { channel: channelPattern, size: filteredDevices.size },
+            NexxusTransportManagerWorker.loggerLabel
+          );
         }
       }
     }
 
-    NexxusTransportManagerWorker.logger.info(
+    NexxusTransportManagerWorker.logger.debug(
       `Total ${deviceToChannelsMap.size} unique devices to notify for channel: ${JSON.stringify(channel)}`,
-      {
-        channel,
-        size: deviceToChannelsMap.size
-      },
+      { channel, size: deviceToChannelsMap.size },
       NexxusTransportManagerWorker.loggerLabel
     );
 

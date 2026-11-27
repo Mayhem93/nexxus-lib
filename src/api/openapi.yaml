@@ -48,6 +48,18 @@ info:
     answered `413 PayloadTooLargeException`. A body that isn't valid JSON is
     answered `400 InvalidParametersException`.
 
+    ### Writes
+
+    `POST /model`, `PUT /model` and `DELETE /model` take `items`, a list of
+    records, and `PUT /user` takes `patches`, a list of patches. A request
+    takes at most the deployment's `maxBatchSize` items, or patches in all for
+    `PUT /model` and `PUT /user`: 20 unless configured, and never fewer than 10.
+
+    A write is checked whole before anything is written. The first item found
+    wrong refuses the request with the status it would get on its own, and its
+    place at the start of the message, such as
+    `items[2].patches[0]: Invalid JSON Patch: …` or `patches[1]: …`.
+
     ### Cross-origin requests
 
     A web page served from another origin can call the API only if the
@@ -72,8 +84,8 @@ info:
     | `POST /auth/{strategy}`, `POST /auth/logout`, `POST /user/register`, `POST /device/register`, `PUT /device` | 5 |
     | `GET /device`, `GET /device/list` | 10 |
     | `POST /auth/refresh` | 20 |
-    | `GET /user/me`, `PUT /user`, `POST /model`, `DELETE /model/{id}`, `POST /subscription`, `DELETE /subscription` | 60 |
-    | `POST /model/{type}/search`, `PUT /model/{id}` | 90 |
+    | `GET /user/me`, `PUT /user`, `POST /model`, `DELETE /model`, `POST /subscription`, `DELETE /subscription` | 60 |
+    | `POST /model/{type}/search`, `PUT /model` | 90 |
     | `POST /model/count` | 120 |
     | `GET /model/{id}` | 240 |
 
@@ -114,8 +126,12 @@ tags:
       per socket.
   - name: Models
     description: |
-      CRUD over application-defined models. Writes are accepted asynchronously
-      (`202`) and applied shortly after.
+      CRUD over application-defined models. Writes take a list of records,
+      are accepted asynchronously (`202`, with a `requestId`) and applied
+      shortly after, each record on its own. The connection a write names in
+      `nxx-connection-id` is then sent `request_completed`, `request_failed`
+      or both, with that `requestId`, over the transport. They name the records
+      by their place in `items` when not all of them ended the same way.
   - name: Subscriptions
     description: |
       Real-time channels. Each subscription belongs to one connection of a
@@ -505,8 +521,8 @@ paths:
       tags: [ Users ]
       summary: Update the authenticated user
       description: |
-        Applies a patch to the account the token names. There is no user
-        parameter.
+        Applies `patches` to the account the token names, in order, as one
+        write. There is no user parameter.
 
         Refused paths: `username`, `userType`, `authProviders`, `devices`,
         `createdAt`, `updatedAt`, and anything under a `details.$…` key (see
@@ -515,6 +531,9 @@ paths:
         Patching `password` hashes the value server-side and, on an account that
         had none, adds `local` to `authProviders`. A password can only be set
         with `replace`, to a non-empty string; anything else is a `400`.
+
+        One refused patch refuses the request, with its place at the start of
+        the message, such as `patches[1]: …`.
       parameters:
         - $ref: '#/components/parameters/AppId'
       requestBody:
@@ -523,13 +542,19 @@ paths:
           application/json:
             schema:
               type: object
-              required: [ patch ]
+              required: [ patches ]
               properties:
-                patch:
-                  $ref: '#/components/schemas/JsonPatch'
+                patches:
+                  type: array
+                  minItems: 1
+                  description: |
+                    Applied in order. At most the deployment's `maxBatchSize`,
+                    20 unless configured.
+                  items:
+                    $ref: '#/components/schemas/JsonPatch'
       responses:
         '200':
-          description: The patch was accepted.
+          description: The patches were applied.
           content:
             application/json:
               schema:
@@ -741,23 +766,33 @@ paths:
   /model:
     post:
       tags: [ Models ]
-      summary: Create a model instance
+      summary: Create model instances
       description: |
-        Creates one instance of a model type.
+        Creates the records in `items`, which can be of different model types.
 
-        Accepted asynchronously — the object is persisted shortly after and is
-        not readable at the moment this returns.
+        Accepted asynchronously — the objects are persisted shortly after and
+        are not readable at the moment this returns.
 
         A model declared `transient` is never stored; it goes straight to
-        subscribers.
+        subscribers. A request creates transient models or stored ones, not
+        both.
       parameters:
         - $ref: '#/components/parameters/AppId'
+        - $ref: '#/components/parameters/DeviceConnectionId'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AppModelCreate'
+              type: object
+              required: [ items ]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  description: At most the deployment's `maxBatchSize`, 20 unless configured.
+                  items:
+                    $ref: '#/components/schemas/AppModelCreate'
       responses:
         '202':
           $ref: '#/components/responses/WriteAccepted'
@@ -773,6 +808,96 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      tags: [ Models ]
+      summary: Patch model instances
+      description: |
+        Applies each item's `patches` to its record, in order, as one write.
+        The records can be of different model types.
+
+        Accepted asynchronously. A `transient` model cannot be updated.
+
+        A record the caller's role may not write is refused with `403` whether
+        or not it exists. Otherwise a record that doesn't exist is accepted, and
+        its item then fails with `not_found`.
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+        - $ref: '#/components/parameters/DeviceConnectionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ items ]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  description: |
+                    Each record at most once. At most the deployment's
+                    `maxBatchSize` patches in all, 20 unless configured.
+                  items:
+                    $ref: '#/components/schemas/AppModelUpdate'
+      responses:
+        '202':
+          $ref: '#/components/responses/WriteAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ModelNotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [ Models ]
+      summary: Delete model instances
+      description: |
+        Deletes the records in `items`, which can be of different model types.
+        Accepted asynchronously. A `transient` model cannot be deleted.
+
+        A record the caller's role may not delete is refused with `403`
+        whether or not it exists. Otherwise a record that doesn't exist, or no
+        longer does, is accepted, and its item then fails with `not_found`.
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+        - $ref: '#/components/parameters/DeviceConnectionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ items ]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  description: |
+                    Each record at most once. At most the deployment's
+                    `maxBatchSize`, 20 unless configured.
+                  items:
+                    $ref: '#/components/schemas/AppModelDelete'
+      responses:
+        '202':
+          $ref: '#/components/responses/WriteAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ModelNotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/Unavailable'
 
@@ -938,82 +1063,6 @@ paths:
           $ref: '#/components/responses/ModelNotFound'
         '429':
           $ref: '#/components/responses/TooManyRequests'
-    put:
-      tags: [ Models ]
-      summary: Patch one instance
-      description: |
-        Applies a patch to one instance.
-
-        Accepted asynchronously. A `transient` model cannot be updated.
-
-        An object the caller's role may not write is refused with `403` whether
-        or not it exists.
-      parameters:
-        - $ref: '#/components/parameters/AppId'
-        - $ref: '#/components/parameters/ModelId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [ type, patch ]
-              properties:
-                type:
-                  type: string
-                  description: A model type the application's schema declares.
-                patch:
-                  $ref: '#/components/schemas/JsonPatch'
-      responses:
-        '202':
-          $ref: '#/components/responses/WriteAccepted'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/ModelNotFound'
-        '429':
-          $ref: '#/components/responses/TooManyRequests'
-        '503':
-          $ref: '#/components/responses/Unavailable'
-    delete:
-      tags: [ Models ]
-      summary: Delete one instance
-      description: |
-        Deletes one instance. Accepted asynchronously. A `transient` model
-        cannot be deleted.
-      parameters:
-        - $ref: '#/components/parameters/AppId'
-        - $ref: '#/components/parameters/ModelId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [ type ]
-              properties:
-                type:
-                  type: string
-                  description: A model type the application's schema declares.
-      responses:
-        '202':
-          $ref: '#/components/responses/WriteAccepted'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/ModelNotFound'
-        '429':
-          $ref: '#/components/responses/TooManyRequests'
-        '503':
-          $ref: '#/components/responses/Unavailable'
 
   /subscription:
     post:
@@ -1210,6 +1259,17 @@ components:
       schema:
         type: string
         pattern: '^[A-Za-z0-9_:-]{1,256}$'
+    DeviceConnectionId:
+      name: nxx-connection-id
+      in: header
+      required: false
+      description: |
+        The connection to tell how the request ended: a `connectionId` of the
+        token's device, as the transport answered `register` with. Without it,
+        or without a token, no connection is told.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_:-]{1,256}$'
     ModelId:
       name: id
       in: path
@@ -1365,6 +1425,45 @@ components:
           distance: 5000
           note: Morning loop
 
+    AppModelUpdate:
+      type: object
+      description: A record to patch, and the patches to apply to it, in order.
+      required: [ id, type, patches ]
+      properties:
+        id:
+          type: string
+          description: Instance id.
+        type:
+          type: string
+          description: A model type the application's schema declares.
+        patches:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/JsonPatch'
+      examples:
+        - id: 0b8e3c1a-5f2d-4b7e-9c41-2d6f8a1e7b30
+          type: runs
+          patches:
+            - op: replace
+              path: [ note ]
+              value: [ Evening loop ]
+            - op: incr
+              path: [ distance ]
+              value: [ 500 ]
+
+    AppModelDelete:
+      type: object
+      description: A record to delete.
+      required: [ id, type ]
+      properties:
+        id:
+          type: string
+          description: Instance id.
+        type:
+          type: string
+          description: A model type the application's schema declares.
+
     JsonPatch:
       type: object
       description: |
@@ -1481,6 +1580,15 @@ components:
             properties:
               message:
                 type: string
+              requestId:
+                type: string
+                format: uuid
+                description: |
+                  The id given to this request. The `request_completed` and
+                  `request_failed` frames sent to the connection named in
+                  `nxx-connection-id` carry it, and so do the request's events
+                  on that connection, in `metadata.requestId`. Those frames can
+                  arrive before this response.
 
     BadRequest:
       description: The request is malformed or a parameter is invalid.

@@ -68,6 +68,14 @@ export class NexxusRabbitMq extends NexxusMessageQueueAdapter<RabbitMQConfig, Ne
   protected static cliArgs: ConfigCliArgs = [];
   protected reconnectDelayMs: number = 5000; //TODO: make this configurable
 
+  /**
+   * Headers on a message a consumer dead-lettered itself, standing in for the
+   * `x-death` the broker adds to one it dead-letters: the queue it was given up
+   * on from, and when (an ISO 8601 date).
+   */
+  private static readonly DEAD_LETTERED_FROM_HEADER = 'nexxus-dead-lettered-from';
+  private static readonly DEAD_LETTERED_AT_HEADER = 'nexxus-dead-lettered-at';
+
   private connection: amqplib.ChannelModel | null = null;
   /** A confirm channel: the broker acknowledges every message published on it. */
   private channel: amqplib.ConfirmChannel | null = null;
@@ -203,20 +211,61 @@ export class NexxusRabbitMq extends NexxusMessageQueueAdapter<RabbitMQConfig, Ne
       NexxusRabbitMq.loggerLabel,
     );
 
-    // Content-type reflects the post-compression wire shape so any inspector
-    // (RabbitMQ management UI, tracing) knows not to try JSON-parsing the raw
-    // bytes.
-    const options : amqplib.Options.Publish = {
+    // The callback runs when the broker acks or nacks the message, and with
+    // an error when the channel closes before it does.
+    return new Promise((resolve, reject) => {
+      channel.sendToQueue(queueName, content, this.publishOptions(metadata), (err) => err ? reject(err) : resolve());
+    });
+  }
+
+  /**
+   * Published to the `deadLetters` exchange under the queue's name, which is
+   * how the broker routes a message it dead-letters from that queue: it lands
+   * in `<queue>.dlq`, or nowhere for a queue without one. In place of the
+   * broker's `x-death`, it carries the `nexxus-dead-lettered-from` and
+   * `nexxus-dead-lettered-at` headers.
+   */
+  protected doDeadLetter(queueName: NexxusQueueName, content: Buffer): Promise<void> {
+    const channel = this.channel;
+
+    if (!channel) {
+      return Promise.reject(new Error('no open channel'));
+    }
+
+    NexxusRabbitMq.logger.debug(
+      `Dead-lettering a message from RabbitMQ queue ${queueName} (${content.length} bytes${this.compressor ? ', compressed' : ''})`,
+      NexxusRabbitMq.loggerLabel,
+    );
+
+    const options = this.publishOptions({
+      headers: {
+        [NexxusRabbitMq.DEAD_LETTERED_FROM_HEADER]: queueName,
+        [NexxusRabbitMq.DEAD_LETTERED_AT_HEADER]: new Date().toISOString()
+      }
+    });
+
+    return new Promise((resolve, reject) => {
+      channel.publish(
+        NexxusRabbitMqBootstrapper.DEAD_LETTER_EXCHANGE,
+        queueName,
+        content,
+        options,
+        (err) => err ? reject(err) : resolve()
+      );
+    });
+  }
+
+  /**
+   * Persistent, with the content type of the bytes as they go on the wire:
+   * compressed, they mustn't be read as JSON by anything that inspects them
+   * (the management UI, tracing).
+   */
+  private publishOptions(metadata?: amqplib.Options.Publish): amqplib.Options.Publish {
+    return {
       persistent: true,
       contentType: this.compressor ? 'application/octet-stream' : 'application/json',
       ...metadata || {}
     };
-
-    // The callback runs when the broker acks or nacks the message, and with
-    // an error when the channel closes before it does.
-    return new Promise((resolve, reject) => {
-      channel.sendToQueue(queueName, content, options, (err) => err ? reject(err) : resolve());
-    });
   }
 
   public async queueExists(name: string): Promise<boolean> {

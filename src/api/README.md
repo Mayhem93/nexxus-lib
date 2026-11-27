@@ -14,7 +14,7 @@ An application either **has authentication** — users sign in, and every token 
 
 Where a request goes:
 
-- **Model writes** — create, patch, delete — are validated against the model's schema and, on applications with access control, the caller's roles. They are queued for the Writer worker and answered with `202 Accepted`; the change is applied shortly after.
+- **Model writes** — create, patch, delete — take a list of records. They are validated against the models' schemas and, on applications with access control, the caller's roles. Each request is queued for the Writer worker as one message and answered with `202 Accepted` and a `requestId`; the changes are applied shortly after.
 - **Transient models** are never stored. Creating one goes straight to the Transport Manager, which notifies subscribers.
 - **Model reads** — get, search, count — query the database.
 - **User accounts** are written to the database directly.
@@ -123,6 +123,7 @@ The API reads the `app` section of the config file. The `database`, `message_que
 | `message_queue` | yes | Message-queue adapter: `NexxusRabbitMq`, or an npm package name. |
 | `ssl.sslKeyPath`, `ssl.sslCertPath` | no | PEM key and certificate. When set, the API serves HTTPS only and sends `Strict-Transport-Security`. The certificate file holds the full chain: the server's certificate first, then the intermediate certificates. Without the intermediates, clients outside a browser, such as Node, refuse the connection. |
 | `maxBodySize` | no | Largest request body in bytes, 65536–1048576. Default `65536`. |
+| `maxBatchSize` | no | The most items `POST /model` and `DELETE /model` take, and the most patches `PUT /model` and `PUT /user` take, 10–100. Default `20`. See [Model writes](#model-writes). |
 | `trustProxy` | no | How many proxies in front of the API add the client's address to `X-Forwarded-For`, 0–10. Default `0`: the client's address is the connection's. See [Behind a load balancer](#behind-a-load-balancer). |
 | `cors.origins` | no | Origins whose web pages may call the API from a browser: exact origins, or `*` for any. Default: none. See [Browsers (CORS)](#browsers-cors). |
 | `rateLimit.enabled` | no | `true` turns on [rate limits](#rate-limits) for every application that doesn't set its own `rateLimit.enabled`. Default `false`. |
@@ -170,16 +171,36 @@ These live on each application's document (see [`nexxus-core-lib`](../core/READM
 | `GET` | `/device/list` | The signed-in user's devices. |
 | `GET` | `/device` | The calling device. |
 | `PUT` | `/device` | Renames the calling device. |
-| `POST` | `/model` | Creates a model instance. |
+| `POST` | `/model` | Creates model instances. |
+| `PUT` | `/model` | Patches model instances. |
+| `DELETE` | `/model` | Deletes model instances. |
 | `POST` | `/model/count` | Counts matching instances. |
 | `POST` | `/model/{type}/search` | Searches instances of a model. |
 | `GET` | `/model/{id}` | Reads one instance. |
-| `PUT` | `/model/{id}` | Patches one instance. |
-| `DELETE` | `/model/{id}` | Deletes one instance. |
 | `POST` | `/subscription` | Subscribes one connection of the calling device, named in `nxx-connection-id`, to a channel. Returns the first page of data and the channel id. |
 | `DELETE` | `/subscription` | Unsubscribes one connection of the calling device, named in `nxx-connection-id`, from a channel. |
 
 `POST /auth/{strategy}` exists for every strategy in `app.auth.availableStrategies`, and the callback for those that use one (`google`). An application that doesn't enable the strategy gets `404`.
+
+### Model writes
+
+`POST /model`, `PUT /model` and `DELETE /model` take `items`, a list of records, which can be of different models:
+
+| Route | Each item |
+| --- | --- |
+| `POST /model` | A record to create: `type`, and the fields the model declares. |
+| `PUT /model` | `{ id, type, patches }`: the patches are applied to the record in order, as one write. |
+| `DELETE /model` | `{ id, type }` |
+
+```json
+{ "items": [ { "id": "r1", "type": "runs", "patches": [ { "op": "incr", "path": [ "distance" ], "value": [ 500 ] } ] } ] }
+```
+
+- A request takes at most `app.maxBatchSize` items, 20 unless set. For `PUT /model`, it's the patches of all its items that count.
+- A request is checked whole before anything is queued. The first item found wrong refuses it, with the status it would get on its own and its place at the start of the message: `items[2]: …`, or `items[2].patches[0]: …` for a patch.
+- These are answered `400 InvalidParametersException` too: no `items`, the same `id` twice, or transient and stored models in one create.
+- A request is answered `202` with a `requestId`, and queued as one message. Each item then succeeds or fails on its own. The connection named in `nxx-connection-id` is told which, by their places in `items`: see the [websockets protocol](../worker/README.md#server--client).
+- `PUT /user` takes `patches`, applied in order as one write. It takes at most `app.maxBatchSize` of them, and an error names the patch: `patches[1]: …`.
 
 ---
 
@@ -187,6 +208,7 @@ These live on each application's document (see [`nexxus-core-lib`](../core/READM
 
 - Every route except `GET /` and `GET /auth/{strategy}/callback` requires the `nxx-app-id` header. It is not a secret.
 - `/subscription` also requires `nxx-connection-id`: the `connectionId` the transport answered `register` with. It must name an open connection of the token's device, or the request gets `409 DeviceNotConnectedException`.
+- `POST /model`, `PUT /model` and `DELETE /model` take `nxx-connection-id` too, optionally: the connection of the token's device to tell how the request ended. It's sent `request_completed`, `request_failed` or both, with the `requestId` the `202` returned — see the [websockets protocol](../worker/README.md#server--client). A value that isn't a connection id is answered `400 InvalidParametersException`.
 - Tokens go in `Authorization: Bearer <token>`. On an application with authentication, every route needs one except `GET /`, `/user/register` and the `/auth/*` routes. On an application without authentication, only `/device` and `/subscription` need one — the token from `/device/register`.
 - Dates are UNIX timestamps in seconds.
 
@@ -206,7 +228,7 @@ A request the database fails is answered `500 ServerErrorException` with a gener
 
 A model write the message queue doesn't confirm is answered `503 ServiceUnavailableException` instead of `202`.
 
-Each request is logged at `info` when it completes, with its method, URL, status and duration. Errors with a `5xx` status are logged at `error`, others at `info`.
+Each request is logged at `info` when it completes, with its method, URL, status and duration, and a model write's `requestId`. The workers' log lines about the write carry the `requestId` too. Errors with a `5xx` status are logged at `error`, others at `info`.
 
 ---
 
@@ -219,8 +241,8 @@ Off unless `app.rateLimit.enabled` or the application's own `rateLimit.enabled` 
 | `POST /auth/{strategy}`, `POST /auth/logout`, `POST /user/register`, `POST /device/register`, `PUT /device` | 5 |
 | `GET /device`, `GET /device/list` | 10 |
 | `POST /auth/refresh` | 20 |
-| `GET /user/me`, `PUT /user`, `POST /model`, `DELETE /model/{id}`, `POST /subscription`, `DELETE /subscription` | 60 |
-| `POST /model/{type}/search`, `PUT /model/{id}` | 90 |
+| `GET /user/me`, `PUT /user`, `POST /model`, `DELETE /model`, `POST /subscription`, `DELETE /subscription` | 60 |
+| `POST /model/{type}/search`, `PUT /model` | 90 |
 | `POST /model/count` | 120 |
 | `GET /model/{id}` | 240 |
 

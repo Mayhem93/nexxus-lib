@@ -12,10 +12,12 @@ The ready-to-run workers are [nexxus-worker-writer](https://github.com/Mayhem93/
 
 How a change travels:
 
-1. The API publishes each model write to the `writer` queue. Transient models skip the Writer and go to `transport-manager` directly.
-2. The **Writer** applies the write to the database and publishes the change to `transport-manager`.
-3. The **Transport Manager** finds every connection subscribed to the change, and publishes a `device_message` to each connection's transport queue.
-4. The **transport** delivers it — the websockets transport over the connection's open socket.
+1. The API publishes each write request to the `writer` queue as one message, its records in the request's order. A create of transient models skips the Writer and goes to `transport-manager` directly.
+2. The **Writer** applies the records to the database and publishes the ones it wrote to `transport-manager`, in one message.
+3. The **Transport Manager** finds every connection subscribed to each change, and publishes to each connection's transport queue a `device_message` with all of that connection's events.
+4. The **transport** delivers them — the websockets transport over the connection's open socket.
+
+Every write request travels with its `origin`: the `requestId` the API answered it with, and the device and connection that sent it. That connection is told how each item of the request ended, with `request_completed` and `request_failed` — see [Server → client](#server--client).
 
 A device can hold several connections at once, one per socket: two browser tabs are two connections of one device. Each subscribes on its own. How many it can hold is its application's `connections.maxPerDevice`, 20 by default.
 
@@ -93,12 +95,14 @@ A message whose processing fails is retried or dead-lettered:
 - **Any other failure** — retried after 1 s, 2 s and 4 s, then dead-lettered.
 - **A failure while a service is down** — held until the service is back, then retried. It doesn't count as a retry.
 
+The Writer fails a record that can't be written on its own, without failing the rest of its message — see [Writer](#writer). When the Writer or the Transport Manager dead-letters a write, the connection that sent it gets `request_failed` — see [Writer](#writer) and [Transport Manager](#transport-manager).
+
 When the broker doesn't confirm a message a worker publishes on to the next stage:
 
-- **Writer** — the message it was processing still succeeds, since its write has already happened and retrying would repeat it. The failure is logged as an error, and the event it carried is lost.
-- **Transport Manager** — the event fails, so it's retried and dead-lettered like any other failure. It waits for every fan-out message to be confirmed first. A device may then receive the same event twice.
+- **Writer** — the message it was processing still succeeds, since its records are already written and retrying would write them again. The failure is logged as an error, and the events it carried are lost. Its dead-letter copy of the records it gave up on is the exception: the message is tried again, without writing anything again, and on its last try the failure is logged.
+- **Transport Manager** — the message fails, so it's retried and dead-lettered like any other failure. It waits for every fan-out message to be confirmed first. A device may then receive the same events twice.
 
-Messages dead-lettered from `writer` and `transport-manager` land in `writer.dlq` and `transport-manager.dlq`, created by the deployment bootstrap. Each keeps the newest `message_queue.deadLetterMaxLength` messages (100 by default), for `message_queue.deadLetterRetention` seconds (3 days by default); a transport's are dropped. Each one is logged with its queue, event and error. See [`nexxus-message-queue-lib`](../message_queue/README.md#failed-messages).
+Messages dead-lettered from `writer` and `transport-manager` land in `writer.dlq` and `transport-manager.dlq`, created by the deployment bootstrap. The Writer also puts the records it gives up on in `writer.dlq` itself: the message it received, with only those records in `data`. Each dead-letter queue keeps the newest `message_queue.deadLetterMaxLength` messages (100 by default), for `message_queue.deadLetterRetention` seconds (3 days by default); a transport's are dropped. Each dead-lettered message is logged with its queue, event and error, and each record the Writer gives up on with its id and error. See [`nexxus-message-queue-lib`](../message_queue/README.md#failed-messages).
 
 `close()` deregisters from the Hub, stops the management server, stops consuming and gives the messages being processed up to 10 seconds to finish, then disconnects from the database, message queue and Redis. A message still running after that goes back to its queue.
 
@@ -160,21 +164,37 @@ No worker reads environment variables of its own.
 
 ### Writer
 
-- **Create** — validates the record against the model's schema, stores it, and publishes `model_created`. When the record is already stored, the same message is being processed again, usually after the message-queue connection dropped before the message was acknowledged. The Writer then publishes the record as stored, or nothing if it has been deleted since.
-- **Update** — validates each patch, adds one that sets `updatedAt`, and applies them. It publishes `model_updated` with the record's filterable fields as they are after the update. An update for a record that doesn't exist is dropped, with a warning.
-- **Delete** — removes the record and publishes `model_deleted`. A delete for a record that's already gone publishes nothing.
+The Writer handles the records of a message together, with one database call per try. Each record succeeds or fails on its own.
+
+- **Create** — validates each record against its model's schema, stores them, and publishes `model_created`. A record already stored means the same message is being processed again, usually after the message-queue connection dropped before the message was acknowledged. The Writer then publishes the record as stored, or nothing if it has been deleted since.
+- **Update** — validates each record's patches, adds one that sets `updatedAt`, and applies them to the record in order, as one write. It publishes `model_updated` with each record's filterable fields as they are after the update. A record that doesn't exist fails with `not_found`.
+- **Delete** — removes the records and publishes `model_deleted`. A record that doesn't exist, or no longer does, fails with `not_found`.
+- A record that can't be written as sent, or that the database refuses for good, fails with `invalid`, and the error's message. A record that fails in a way worth retrying is tried again, alone, after 1 s, 2 s and 4 s; on its last try it fails with `error`.
+- Once every record of a message is settled, the Writer publishes these, each when there's something to put in it:
+  - the records written, to `transport-manager`, in one message, with `items` naming their places in the request when they aren't all of it;
+  - the records that failed, to `transport-manager`, in one `request_failed`, unless the request came without a connection;
+  - the records that failed for good, missing ones aside, to `writer.dlq`, in one message.
+- A message dead-lettered whole fails its records not settled yet: with `invalid` and the error's message when the request can't be carried out, with `error` when its retries ran out. The records already written are passed on.
 - On applications with access control, it also keeps the Redis copy of the fields ACL conditions are checked against.
 
 ### Transport Manager
 
-For each change, it collects:
+It handles the changes of a message together. For each change, it collects:
 
 - every connection with a subscription to a channel the change falls under, and
 - every connection with a filtered subscription whose filter matches the changed record: the new record for a create, its filterable fields after an update, its filterable fields as they were before a delete.
 
-Connections are grouped by transport queue and by the channels they matched, and each group gets one `device_message`, which lists each connection as `{ deviceId, connectionId }`.
+Each Redis lookup is made once per message, however many changes it holds.
+
+Each connection gets one `device_message` with all of its events from the message, in the request's order. Connections on one transport queue that get the same events through the same channels share one, which lists each of them as `{ deviceId, connectionId }`.
 
 A stored filter that no longer compiles against the model's schema — after a field it names was removed, for example — is skipped with a warning; everyone else is still notified.
+
+The connection that sent the request:
+
+- The `device_message` that reaches it carries the request's `origin`, and the message's `items` when it has them. It's published once every other `device_message` of the message is confirmed. When none reaches the connection, its transport gets a `device_message` with no recipients and no events, carrying the `origin`. A connection that's gone, or closing, gets nothing.
+- Each `request_failed` from the Writer is passed on to the transport holding that connection.
+- When the Transport Manager dead-letters a message, it sends that transport a `request_failed` with `not_notified`, for the message's `items`, or for the whole request when it has none. A `request_failed` it dead-letters is dropped.
 
 ### Websockets transport
 
@@ -214,14 +234,36 @@ A frame can be at most `maxMessageSize` bytes after decompression, 16 KiB unless
 | `model_created` | `{ "event", "model": { …the record }, "metadata": { "channels" } }` |
 | `model_updated` | `{ "event", "model": { "id", "type", "appId", "userId", "version" }, "patches": [ { "op", "path", "value" } ], "metadata": { "channels" } }` |
 | `model_deleted` | `{ "event", "model": { "id", "type", "appId", "userId" }, "metadata": { "channels" } }` |
+| `request_completed` | `{ "event", "requestId", "items" }` |
+| `request_failed` | `{ "event", "requestId", "reason", "message" }`, or `{ "event", "requestId", "items": [ { "index", "reason", "message" } ] }` |
 | `error` | `{ "message", "code" }` |
 
 - `metadata.channels` lists the channel ids, as returned by `POST /subscription`, that the event matched.
 - `model.userId` is the id of the user who owns the record, which isn't necessarily whoever changed it.
-- `patches` on `model_updated` are in the format `PUT /model/{id}` takes — the `JsonPatch` schema in the API's `openapi.yaml` describes each `op` — plus one that sets `updatedAt`.
+- `patches` on `model_updated` are the record's patches as `PUT /model` took them — the `JsonPatch` schema in the API's `openapi.yaml` describes each `op` — plus one that sets `updatedAt`.
 - `model.version` on `model_updated` is the record's version after the update. Apply the patches when it is one more than your copy's version; on a larger gap, read the record again.
 - The same event can arrive more than once. A repeated `model_updated` carries the version your copy already has.
 - An `error` frame doesn't say which frame it answers.
+
+`request_completed` and `request_failed` go to the connection a create, update or delete named in `nxx-connection-id`, with the `requestId` its `202` returned. Each item of the request succeeds or fails on its own, and these frames name items by their place in the request's `items`, from 0:
+
+| How the request ended | Frames |
+| --- | --- |
+| Every item went through | `request_completed` without `items` |
+| Every item failed, all with the same `reason` and `message` | `request_failed` with `reason` and `message` |
+| Every item failed, not all the same way | `request_failed` with `items` |
+| Some items went through, some failed | `request_completed` with `items`, and `request_failed` with `items`, in either order |
+
+- An item went through when it was written and its subscribers were told. When the connection is subscribed to the request's changes too, their events come first, in the request's order, each with the `requestId` in `metadata.requestId`.
+- A `request_completed` or `request_failed` can arrive before the `202`, and more than once. Rarely, items that went through are named by a `request_failed` with `not_notified`, whether or not a `request_completed` came for them; they went through either way.
+- No answer comes for a request without a token, one that names no connection, or one whose connection closed first. A request can also go unanswered when a worker stops mid-request.
+
+| `reason` | Meaning |
+| --- | --- |
+| `not_found` | The record to update or delete doesn't exist: it never did, or it was deleted. |
+| `invalid` | The item can't be carried out, however often it's sent. `message` says why. |
+| `error` | It kept failing until the Writer gave up on it. |
+| `not_notified` | The item went through, but its subscribers weren't told. |
 
 | `code` | Meaning |
 | --- | --- |
@@ -254,7 +296,7 @@ A frame can be at most `maxMessageSize` bytes after decompression, 16 KiB unless
 
 The built-in workers are subclasses of the exported base classes.
 
-- **`NexxusBaseWorker`** — set `queueName` and `nodeRole`, a static `schemaPath` for the worker's `app` config, and implement `processMessage(msg)`. `publish(queue, payload)` sends to another queue; `getOwnStats()` adds fields to `/stats`. Nothing built in publishes to a custom queue. `onServiceDown(name)` runs when the database (`db`), message queue (`mq`) or Redis (`redis`) disconnects; `beforeResume()` runs before consuming resumes, once all three are back, and rejecting from it is fatal.
+- **`NexxusBaseWorker`** — set `queueName` and `nodeRole`, a static `schemaPath` for the worker's `app` config, and implement `processMessage(msg)`. `publish(queue, payload)` sends to another queue; `getOwnStats()` adds fields to `/stats`. Nothing built in publishes to a custom queue. `onServiceDown(name)` runs when the database (`db`), message queue (`mq`) or Redis (`redis`) disconnects; `beforeResume()` runs before consuming resumes, once all three are back, and rejecting from it is fatal. `onDeadLetter(message, error, cause)` runs once a message from the worker's queue has been dead-lettered, with its last error; `cause` is `terminal` or `retries_exhausted`. A message's `retriesLeft` is how many more times it's tried if it fails, `0` on its last try.
 - **`NexxusVolatileTransportWorker`** — for transports that hold open connections. Implement `initTransport()`, `sendToConnection(deviceId, connectionId, data)`, `disconnectDevice(deviceId, reason)` (every connection of the device on this instance), `disconnectConnection(deviceId, connectionId, reason)` (one connection, registered or still registering), `stopAcceptingConnections()`, `disconnectAllDevices(reason)` and `holdsConnection(connectionId)`. `disconnectAllDevices` resolves once every connection has been torn down. `holdsConnection` counts a registering connection as held from before `registerConnection` is called.
   - `authenticateDevice(token)` and `authenticateRefreshedToken(token, deviceId, appId)` check tokens; `authenticateDevice` returns the device's connections and its application's cap too.
   - `registerConnection(deviceId, connectionId)` and `unregisterConnection(deviceId, connectionId)` open and tear down a connection in Redis.
@@ -263,6 +305,8 @@ The built-in workers are subclasses of the exported base classes.
   - `evictConnectionsOverCap(registration, connectionId, lostConnectionId)`, once a connection has registered, evicts the device's oldest connections over the cap, in the background. A `connection_evicted` message is handled for you, through `disconnectConnection`.
   - Slot queues come with it.
 - **`NexxusPersistentTransportWorker`** — for push services (APNs, FCM, …). All instances share one queue. Implement `initTransport()` and `sendToConnection(deviceId, connectionId, data)`; a push connection's id is its push token. `registerConnection(deviceId, connectionId)` and `unregisterConnection(deviceId, connectionId)` open and tear down one. No push transport ships yet.
+
+`sendToConnection` is handed model events, and `request_completed` and `request_failed` for the connection that sent a write. The base class hands it every event of a `device_message` for each recipient, in order. For the connection that sent the request, it adds `metadata.requestId` to each event, then sends `request_completed`, with the message's `items` when it has them. A push transport has no connection to send the last two over: drop them.
 
 `processMessage` or `sendToConnection` handed an event it doesn't handle rejects with `NexxusWorkerUnsupportedEventException`, so the message is dead-lettered at once.
 

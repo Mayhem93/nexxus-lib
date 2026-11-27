@@ -605,6 +605,25 @@ export class NexxusDevice {
   }
 
   /**
+   * The queue an open connection of a device is reached through. Null when the
+   * device has no such connection, the connection is closing, the device
+   * doesn't exist, or the id can't name a connection.
+   */
+  public static async getConnectionTransport(deviceId: string, connectionId: string): Promise<string | null> {
+    if (!NexxusDevice.isValidConnectionId(connectionId)) {
+      return null;
+    }
+
+    const res = await NexxusRedis.instance.getClient().json.get(
+      NexxusDevice.getKey(deviceId),
+      { path: NexxusDevice.connectionPath(connectionId) }
+    ) as NexxusDeviceConnection[] | null;
+    const connection = res?.[0];
+
+    return connection && !connection.closing ? connection.transport : null;
+  }
+
+  /**
    * The JSON path of a connection's entry. Throws on an id that isn't valid,
    * so no other id reaches a path or a route.
    */

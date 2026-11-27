@@ -1,6 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NexxusBaseWorker } from '@mayhem93/nexxus-worker-lib';
-import { NexxusApplication, NexxusAclRole, DEFAULT_ACL_ROLE_ID, WinstonNexxusLogger, FatalErrorException } from '@mayhem93/nexxus-core-lib';
+import {
+  NexxusApplication,
+  NexxusAclRole,
+  DEFAULT_ACL_ROLE_ID,
+  WinstonNexxusLogger,
+  FatalErrorException,
+  UnknownModelTypeException
+} from '@mayhem93/nexxus-core-lib';
 import { NexxusElasticsearchDb } from '@mayhem93/nexxus-database-lib';
 import { NexxusRabbitMq } from '@mayhem93/nexxus-message-queue-lib';
 import { makeHarness, logger, dbState, mqState, resetWorkerStatics, fakeDelivery, type WorkerHarness } from './harness';
@@ -20,6 +27,19 @@ class FakeWorker extends NexxusBaseWorker<any> {
 
 class StatsWorker extends FakeWorker {
   protected async getOwnStats(): Promise<any> { return { custom: 42 }; }
+}
+
+/** Fails every message for good, and records what it's told about each one dead-lettered. */
+class GivingUpWorker extends FakeWorker {
+  public deadLettered: unknown[][] = [];
+
+  protected async processMessage(): Promise<void> {
+    throw new UnknownModelTypeException('No model type "x"');
+  }
+
+  protected async onDeadLetter(...args: unknown[]): Promise<void> {
+    this.deadLettered.push(args);
+  }
 }
 
 /** Fails while any service is down, the way a handler whose database is unreachable does. */
@@ -331,6 +351,23 @@ describe('NexxusBaseWorker init / close', () => {
 
     await vi.waitFor(() => expect(d.settled).toEqual([ 'ack' ]));
     expect(w.processed).toHaveLength(1);
+  });
+
+  it('hands each message from its queue that is dead-lettered to onDeadLetter', async () => {
+    const w = worker(GivingUpWorker) as GivingUpWorker;
+
+    await w.init();
+
+    const d = fakeDelivery({ event: 'model_created' });
+
+    mqState.consumed[0].deliver(d);
+
+    await vi.waitFor(() => expect(w.deadLettered).toHaveLength(1));
+    expect(d.settled).toEqual([ 'deadLetter' ]);
+    // Given up on at its first try, with every retry still left.
+    expect(w.deadLettered[0]).toEqual([
+      { payload: { event: 'model_created' }, metadata: {}, retriesLeft: 3 }, expect.any(UnknownModelTypeException), 'terminal'
+    ]);
   });
 
   it('warns when an upstream fails to close cleanly', async () => {

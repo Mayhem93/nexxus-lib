@@ -337,8 +337,8 @@ describe('Rate-limited routes', () => {
     { route: 'POST /model/count',         method: 'POST',   path: '/model/count',       base: 120, signedIn: true },
     { route: 'POST /model/{type}/search', method: 'POST',   path: '/model/runs/search', base: 90,  signedIn: true },
     { route: 'GET /model/{id}',           method: 'GET',    path: '/model/m1',          base: 240, signedIn: true },
-    { route: 'PUT /model/{id}',           method: 'PUT',    path: '/model/m1',          base: 90,  signedIn: true },
-    { route: 'DELETE /model/{id}',        method: 'DELETE', path: '/model/m1',          base: 60,  signedIn: true },
+    { route: 'PUT /model',                method: 'PUT',    path: '/model',             base: 90,  signedIn: true },
+    { route: 'DELETE /model',             method: 'DELETE', path: '/model',             base: 60,  signedIn: true },
     { route: 'POST /subscription',        method: 'POST',   path: '/subscription',      base: 60,  signedIn: true },
     { route: 'DELETE /subscription',      method: 'DELETE', path: '/subscription',      base: 60,  signedIn: true },
   ];

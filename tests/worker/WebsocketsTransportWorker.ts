@@ -722,6 +722,48 @@ describe('NexxusWebsocketsTransportWorker.sendToConnection', () => {
     }
   });
 
+  it('tells the connection how a request it sent ended', async () => {
+    const w = await build();
+    const client = await registered(w);
+
+    for (const data of [
+      { event: 'request_completed', requestId: 'req-1' },
+      { event: 'request_completed', requestId: 'req-3', items: [ 0, 2 ] },
+      { event: 'request_failed', requestId: 'req-2', reason: 'not_found', message: 'Model instance with ID "r1" not found' },
+      { event: 'request_failed', requestId: 'req-3', items: [ { index: 1, reason: 'not_found', message: 'Model instance with ID "r2" not found' } ] },
+    ] as any[]) {
+      const frame = nextFrame(client);
+
+      await w.sendToConnection('d1', connectionIdOf(client), data);
+
+      expect(await frame).toEqual({ event: data.event, data });
+    }
+  });
+
+  it('sends the connection that sent a request the events naming it, then request_completed', async () => {
+    const w = await build();
+    const client = await registered(w);
+    const frames: any[] = [];
+    const second = { ...CREATED, model: { ...CREATED.model, id: 'r2' } };
+
+    client.on('message', raw => frames.push(JSON.parse(raw.toString())));
+
+    await w.processMessage({ payload: {
+      event: 'device_message',
+      recipients: [ { deviceId: 'd1', connectionId: connectionIdOf(client) } ],
+      events: [ CREATED, second ],
+      origin: `req-1|d1|${connectionIdOf(client)}`,
+    } });
+
+    await waitFor(() => frames.length === 3, 'three frames');
+
+    expect(frames).toEqual([
+      { event: 'model_created', data: { ...CREATED, metadata: { ...CREATED.metadata, requestId: 'req-1' } } },
+      { event: 'model_created', data: { ...second, metadata: { ...second.metadata, requestId: 'req-1' } } },
+      { event: 'request_completed', data: { event: 'request_completed', requestId: 'req-1' } },
+    ]);
+  });
+
   it('logs and ignores a connection it does not hold', async () => {
     const w = await build();
 
@@ -1524,7 +1566,7 @@ describe('NexxusWebsocketsTransportWorker crash cleanup', () => {
     await leftBehind('d1', { ghost: 'websockets-transport_0' });
 
     await w.processMessage({
-      payload: { event: 'device_message', recipients: [ { deviceId: 'd1', connectionId: 'ghost' } ], data: CREATED },
+      payload: { event: 'device_message', recipients: [ { deviceId: 'd1', connectionId: 'ghost' } ], events: [ CREATED ] },
     });
 
     await waitFor(() => openConnections('d1').length === 0, 'the dead connection to be torn down');

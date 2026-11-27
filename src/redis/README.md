@@ -190,9 +190,10 @@ Partition count is a fixed internal constant (16), not a configuration knob.
   - `closeConnection(deviceId, connectionId)` tears a connection down: its routes, then its entry. The device's other connections keep theirs. It returns whether there was one.
   - `addSubscription(deviceId, connectionId, subscription)` and `removeSubscription(...)` subscribe and unsubscribe one connection; a connection that is closing takes no subscription.
   - `getConnections()` returns a loaded device's connections.
+  - `getConnectionTransport(deviceId, connectionId)` returns the queue an open connection is reached through, or `null` when the connection is missing or closing, or the device doesn't exist.
 - **`NexxusRedisSubscription`** — a channel's reverse index; builds the keys, manages partition membership, the scope registry, and the filter registry, and expands fan-out scopes.
 - **`NexxusAuthNonce`** — single-use, expiring nonces scoped to an application, at `nxx:auth-nonce:{appId}:{nonce}`; `issue`, and `consume` as one atomic read-and-delete.
-- **`NexxusModelFieldCache`** — the per-object fields ACL conditions are checked against, at `nxx:field-cache:{objectId}`; kept by the Writer, and expiring.
+- **`NexxusModelFieldCache`** — the per-object fields ACL conditions are checked against, at `nxx:field-cache:{objectId}`; kept by the Writer, and expiring. `get(id)` reads one object's, and `getMany(ids)` many objects' at once, keyed by id; `null` for an object with nothing cached.
 - **`NexxusUsernameLock`** — a lock on one username of one application, at `nxx:username_lock:{appId}:{username}`, held while an account is looked up and created. `acquire` waits up to a few seconds for the holder; `release` frees it only for its holder. It expires on its own after 10 seconds.
 - **Exception types** — `RedisConnectionErrorException`, `RedisCommandErrorException`, `RedisKeyNotFoundException`, `RedisDeviceInvalidParamsException`, `RedisDeviceNotConnectedException`.
 

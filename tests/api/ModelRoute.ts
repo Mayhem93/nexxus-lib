@@ -8,7 +8,7 @@ import { NexxusModelFieldCache } from '@mayhem93/nexxus-redis';
 import ModelRoute from '../../src/api/src/lib/routes/Model';
 
 import {
-  installApiStatics, seedApp, makeApp, makeAuthApp, dbState, mqState,
+  installApiStatics, seedApp, makeApp, makeAuthApp, dbState, mqState, setApiConfig,
   startTestServer, type TestServer,
 } from './harness';
 import { installFakeRedis } from '../redis/helpers';
@@ -77,6 +77,13 @@ const ALLOW_OWN: NexxusAclStatement[] = [ {
   condition: { StringEquals: { userId: [ '$nxx:userId' ] } },
 } ];
 
+const create = (items: unknown, headers: Record<string, string> = APP_ONLY) => send('POST', '/model', { items }, headers);
+const update = (items: unknown, headers: Record<string, string> = APP_ONLY) => send('PUT', '/model', { items }, headers);
+const remove = (items: unknown, headers: Record<string, string> = APP_ONLY) => send('DELETE', '/model', { items }, headers);
+
+/** An update patch replacing `note`. */
+const noteTo = (value: string) => ({ op: 'replace', path: [ 'note' ], value: [ value ] });
+
 describe('POST /model — create', () => {
   beforeEach(() => {
     installApiStatics();
@@ -85,34 +92,50 @@ describe('POST /model — create', () => {
 
   afterEach(async () => { await server.close(); });
 
-  it('publishes to the writer and answers 202', async () => {
+  it('publishes the items to the writer in one message, in order, and answers 202', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await send('POST', '/model', { type: 'runs', note: 'first run', distance: 5 });
+    const res = await create([ { type: 'runs', note: 'first run', distance: 5 }, { type: 'runs', note: 'second run' } ]);
 
     expect(res.status).toBe(202);
+    expect(mqState.published).toHaveLength(1);
     expect(mqState.published[0]).toMatchObject({
       queue: 'writer',
-      message: { event: 'model_created', data: { type: 'runs', note: 'first run', distance: 5, appId: 'app1' } },
+      message: {
+        event: 'model_created',
+        data: [
+          { type: 'runs', note: 'first run', distance: 5, appId: 'app1' },
+          { type: 'runs', note: 'second run', appId: 'app1' },
+        ],
+      },
     });
+  });
+
+  it('takes items of different models', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await create([ { type: 'runs', note: 'x' }, { type: 'reports', note: 'y' } ]);
+
+    expect(res.status).toBe(202);
+    expect(mqState.published[0]!.message.data.map((record: { type: string }) => record.type)).toEqual([ 'runs', 'reports' ]);
   });
 
   it('answers 503 when the broker does not confirm the write, rather than a 202', async () => {
     await serve(makeApp({ schema: SCHEMA }));
     mqState.publishImpl = () => { throw new Error('message nacked'); };
 
-    const res = await send('POST', '/model', { type: 'runs', note: 'first run' });
+    const res = await create([ { type: 'runs', note: 'first run' } ]);
 
     expect(res.status).toBe(503);
     expect(res.body.error).toBe('ServiceUnavailableException');
   });
 
-  it('stamps the creating user as the owner', async () => {
+  it('stamps the creating user as the owner of every item', async () => {
     await serve(makeAuthApp({ schema: SCHEMA }));
 
-    await send('POST', '/model', { type: 'runs', note: 'x' }, as());
+    await create([ { type: 'runs', note: 'x' }, { type: 'runs', note: 'y' } ], as());
 
-    expect(mqState.published[0]!.message.data.userId).toBe('u1');
+    expect(mqState.published[0]!.message.data.map((record: { userId: string }) => record.userId)).toEqual([ 'u1', 'u1' ]);
   });
 
   /**
@@ -120,37 +143,56 @@ describe('POST /model — create', () => {
    * fan out. Publishing straight to the transport manager skips the database
    * write and the writer's re-validate hop.
    */
-  it('routes a transient model to the transport manager instead of the writer', async () => {
+  it('routes transient models to the transport manager instead of the writer, in one message', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    await send('POST', '/model', { type: 'pings', note: 'ping' });
+    await create([ { type: 'pings', note: 'a' }, { type: 'pings', note: 'b' } ]);
 
-    expect(mqState.published[0]!.queue).toBe('transport-manager');
+    expect(mqState.published).toHaveLength(1);
+    expect(mqState.published[0]).toMatchObject({ queue: 'transport-manager', message: { data: [ { note: 'a' }, { note: 'b' } ] } });
   });
 
-  it('404s a model the schema does not declare', async () => {
+  it('refuses transient and stored models in the same request', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await send('POST', '/model', { type: 'ghost' });
+    const res = await create([ { type: 'runs', note: 'x' }, { type: 'pings', note: 'y' } ]);
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: 'InvalidParametersException',
+      message: 'Transient and stored models can\'t be created in the same request',
+    });
+    expect(mqState.published).toHaveLength(0);
+  });
+
+  it.each([ 'ghost', 'constructor' ])('404s the model "%s", which the application does not have, naming the item', async type => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await create([ { type: 'runs', note: 'x' }, { type } ]);
 
     expect(res.status).toBe(404);
-    expect(res.body.error).toBe('ModelNotFoundException');
+    expect(res.body).toEqual({
+      error: 'ModelNotFoundException',
+      message: `items[1]: Model "${type}" not found in schema for the application "app1"`,
+    });
+    expect(mqState.published).toHaveLength(0);
   });
 
-  it('rejects a field the model schema does not declare', async () => {
+  it('rejects a field the model schema does not declare, naming the item', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await send('POST', '/model', { type: 'runs', undeclared: 'x' });
+    const res = await create([ { type: 'runs', note: 'x' }, { type: 'runs', undeclared: 'x' } ]);
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('InvalidParametersException');
+    expect(res.body.message).toMatch(/^items\[1\]: Invalid model data: /);
     expect(mqState.published).toHaveLength(0);
   });
 
   it('rejects a value of the wrong type', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await send('POST', '/model', { type: 'runs', distance: 'far' });
+    const res = await create([ { type: 'runs', distance: 'far' } ]);
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('InvalidParametersException');
@@ -159,50 +201,51 @@ describe('POST /model — create', () => {
 
   /**
    * Nexxus sets its own fields on a new record — the id, the timestamps, the
-   * version, the application and the owner — so a body naming any of them is
+   * version, the application and the owner — so an item naming any of them is
    * refused rather than having it overwritten.
    */
-  it.each([ 'id', 'createdAt', 'updatedAt', 'version', 'appId', 'userId' ])('rejects a body that sets "%s"', async field => {
+  it.each([ 'id', 'createdAt', 'updatedAt', 'version', 'appId', 'userId' ])('rejects an item that sets "%s"', async field => {
     await serve(makeAuthApp({ schema: SCHEMA }));
 
-    const res = await send('POST', '/model', { type: 'runs', note: 'x', [field]: 'v' }, as());
+    const res = await create([ { type: 'runs', note: 'x', [field]: 'v' } ], as());
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('InvalidParametersException');
-    expect(res.body.message).toContain(`"${field}"`);
+    expect(res.body.message).toBe(`items[0]: Field(s) "${field}" are set by Nexxus and can't be sent`);
     expect(mqState.published).toHaveLength(0);
   });
 
-  it('403s when no role allows creating', async () => {
-    await serve(aclApp([ { effect: 'Allow', action: [ 'read' ], resource: [ 'runs' ] } ]));
+  it('403s when no role allows creating, naming the item', async () => {
+    await serve(aclApp([ { effect: 'Allow', action: [ 'create' ], resource: [ 'runs' ] } ]));
 
-    const res = await send('POST', '/model', { type: 'runs', note: 'x' }, as());
+    const res = await create([ { type: 'runs', note: 'x' }, { type: 'reports', note: 'y' } ], as());
 
     expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: 'AccessDeniedException', message: 'items[1]: Access denied' });
     expect(mqState.published).toHaveLength(0);
   });
 
   /**
-   * Ownership comes from the token alone: a body naming an owner is refused,
+   * Ownership comes from the token alone: an item naming an owner is refused,
    * which is also why the row check below always passes for a role that may
    * only create what it owns.
    */
   it('refuses a client-supplied userId rather than taking it as the owner', async () => {
     await serve(makeAuthApp({ schema: SCHEMA }));
 
-    const res = await send('POST', '/model', { type: 'runs', note: 'x', userId: 'someone-else' }, as());
+    const res = await create([ { type: 'runs', note: 'x', userId: 'someone-else' } ], as());
 
     expect(res.status).toBe(400);
     expect(mqState.published).toHaveLength(0);
   });
 
-  it('row-checks the object it is about to create', async () => {
+  it('row-checks the objects it is about to create', async () => {
     await serve(aclApp(ALLOW_OWN));
 
-    const res = await send('POST', '/model', { type: 'runs', note: 'x' }, as());
+    const res = await create([ { type: 'runs', note: 'x' }, { type: 'runs', note: 'y' } ], as());
 
     expect(res.status).toBe(202);
-    expect(mqState.published[0]!.message.data.userId).toBe('u1');
+    expect(mqState.published[0]!.message.data[1].userId).toBe('u1');
   });
 });
 
@@ -261,9 +304,7 @@ describe('GET /model/:id', () => {
   });
 });
 
-describe('PUT /model/:id — update', () => {
-  const patch = (body: unknown, headers = APP_ONLY) => send('PUT', '/model/m1', body, headers);
-
+describe('PUT /model — update', () => {
   beforeEach(() => {
     installApiStatics();
     installFakeRedis();
@@ -271,94 +312,164 @@ describe('PUT /model/:id — update', () => {
 
   afterEach(async () => { await server.close(); });
 
-  it('publishes the validated patch to the writer', async () => {
+  it('publishes the items to the writer in one message, each with its patches in order', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await patch({ type: 'runs', patch: { op: 'replace', path: [ 'note' ], value: [ 'edited' ] } });
+    const res = await update([
+      { id: 'm1', type: 'runs', patches: [ noteTo('edited'), { op: 'incr', path: [ 'distance' ], value: [ 2 ] } ] },
+      { id: 'r1', type: 'reports', patches: [ noteTo('done') ] },
+    ]);
 
     expect(res.status).toBe(202);
+    expect(mqState.published).toHaveLength(1);
     expect(mqState.published[0]).toMatchObject({ queue: 'writer', message: { event: 'model_updated' } });
-    expect(mqState.published[0]!.message.data[0]).toMatchObject({
-      path: [ 'note' ], metadata: { id: 'm1', type: 'runs', appId: 'app1' },
-    });
+    // Each record named once, with its patches.
+    expect(mqState.published[0]!.message.data).toEqual([
+      { id: 'm1', type: 'runs', appId: 'app1', patches: [ noteTo('edited'), { op: 'incr', path: [ 'distance' ], value: [ 2 ] } ] },
+      { id: 'r1', type: 'reports', appId: 'app1', patches: [ noteTo('done') ] },
+    ]);
   });
 
   it('publishes a remove patch with its values as sent', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await patch({ type: 'runs', patch: { op: 'remove', path: [ 'tags', 'tags' ], value: [ { v: 'old' }, { i: 0 } ] } });
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ { op: 'remove', path: [ 'tags', 'tags' ], value: [ { v: 'old' }, { i: 0 } ] } ] } ]);
 
     expect(res.status).toBe(202);
-    expect(mqState.published[0]!.message.data[0]).toMatchObject({
+    expect(mqState.published[0]!.message.data[0].patches[0]).toEqual({
       op: 'remove', path: [ 'tags', 'tags' ], value: [ { v: 'old' }, { i: 0 } ],
     });
   });
 
-  it('rejects a patch the model schema does not allow', async () => {
+  it('rejects a patch the model schema does not allow, naming it', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await patch({ type: 'runs', patch: { op: 'replace', path: [ 'ghost' ], value: [ 'x' ] } });
+    const res = await update([
+      { id: 'm1', type: 'runs', patches: [ noteTo('x') ] },
+      { id: 'm2', type: 'runs', patches: [ noteTo('y'), { op: 'replace', path: [ 'ghost' ], value: [ 'x' ] } ] },
+    ]);
 
     expect(res.status).toBe(400);
-    expect(res.body.message).toMatch(/Invalid JSON Patch/);
+    expect(res.body.message).toBe('items[1].patches[1]: Invalid JSON Patch: Path "ghost" does not exist in model "runs"');
     expect(mqState.published).toHaveLength(0);
   });
 
-  it('404s a model the schema does not declare', async () => {
+  it('400s a patch it cannot construct', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await patch({ type: 'ghost', patch: { op: 'replace', path: [ 'note' ], value: [ 'x' ] } });
+    for (const [ patch, reason ] of [
+      [ { op: 'move', path: [ 'note' ], value: [ 'x' ] }, 'Unsupported JSON Patch operation: move' ],
+      [ { op: 'replace', path: [ 'note', 'distance' ], value: [ 'x' ] }, 'Path and value arrays must have the same length' ],
+      [ { op: 'replace', path: [ 5 ], value: [ 'x' ] }, 'Patch paths must be strings' ],
+    ]) {
+      const res = await update([ { id: 'm1', type: 'runs', patches: [ patch ] } ]);
+
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe(`items[0].patches[0]: Invalid JSON Patch: ${reason}`);
+    }
+
+    expect(mqState.published).toHaveLength(0);
+  });
+
+  it('requires each item to carry a list of patches', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    for (const patches of [ undefined, [], noteTo('x') ]) {
+      const res = await update([ { id: 'm1', type: 'runs', patches } ]);
+
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('items[0]: "patches" must be a non-empty array');
+    }
+
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ noteTo('x'), 'note' ] } ]);
+
+    expect(res.body.message).toBe('items[0]: patches[1] must be an object');
+  });
+
+  it('404s a model the schema does not declare, naming the item', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ noteTo('x') ] }, { id: 'm2', type: 'ghost', patches: [ noteTo('x') ] } ]);
 
     expect(res.status).toBe(404);
+    expect(res.body.message).toBe('items[1]: Model "ghost" not found in schema for the application "app1"');
     expect(mqState.published).toHaveLength(0);
   });
 
   it('refuses to update a transient model', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await patch({ type: 'pings', patch: { op: 'replace', path: [ 'note' ], value: [ 'x' ] } });
+    const res = await update([ { id: 'p1', type: 'pings', patches: [ noteTo('x') ] } ]);
 
     expect(res.status).toBe(400);
-    expect(res.body.message).toMatch(/transient \(create-only\)/);
+    expect(res.body.message).toBe('items[0]: Model "pings" is transient (create-only) and cannot be updated');
+  });
+
+  it('403s an item whose model no role allows updating, naming it', async () => {
+    await serve(aclApp([ { effect: 'Allow', action: [ 'update' ], resource: [ 'runs' ] } ]));
+
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ noteTo('x') ] }, { id: 'r1', type: 'reports', patches: [ noteTo('x') ] } ], as());
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: 'AccessDeniedException', message: 'items[1]: Access denied' });
+    expect(mqState.published).toHaveLength(0);
   });
 
   /**
-   * A write is row-checked against the object's CURRENT attributes, loaded
+   * A write is row-checked against the objects' CURRENT attributes, loaded
    * through the field cache rather than a full read.
    */
-  it('403s an object owned by someone else, without reading the database', async () => {
+  it('403s an object owned by someone else, naming it, without reading the database', async () => {
     await serve(aclApp(ALLOW_OWN));
-    await new NexxusModelFieldCache('m1', { userId: 'someone-else' }).save();
+    await new NexxusModelFieldCache('m1', { userId: 'u1' }).save();
+    await new NexxusModelFieldCache('m2', { userId: 'someone-else' }).save();
 
-    const res = await patch({ type: 'runs', patch: { op: 'replace', path: [ 'note' ], value: [ 'x' ] } }, as());
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ noteTo('x') ] }, { id: 'm2', type: 'runs', patches: [ noteTo('x') ] } ], as());
 
     expect(res.status).toBe(403);
+    // Its place in the request tells the client nothing it didn't send.
+    expect(res.body).toEqual({ error: 'AccessDeniedException', message: 'items[1]: Access denied' });
     expect(dbState.getItemsCalls).toHaveLength(0);
     expect(mqState.published).toHaveLength(0);
   });
 
-  it('falls back to the database when the field cache misses', async () => {
-    await serve(aclApp(ALLOW_OWN));
-    dbState.getItemsResult = [ stored({ id: 'm1', type: 'runs', userId: 'u1' }) ];
+  it('reads the objects the field cache misses from the database, one call per model', async () => {
+    await serve(aclApp([ { ...ALLOW_OWN[0]!, resource: [ 'runs', 'reports' ] } ]));
+    await new NexxusModelFieldCache('m1', { userId: 'u1' }).save();
+    dbState.getItemsResult = [
+      stored({ id: 'm2', type: 'runs', userId: 'u1' }),
+      stored({ id: 'r1', type: 'reports', userId: 'u1' }),
+      stored({ id: 'm3', type: 'runs', userId: 'u1' }),
+    ];
 
-    const res = await patch({ type: 'runs', patch: { op: 'replace', path: [ 'note' ], value: [ 'x' ] } }, as());
+    const res = await update([
+      { id: 'm1', type: 'runs', patches: [ noteTo('x') ] },
+      { id: 'm2', type: 'runs', patches: [ noteTo('x') ] },
+      { id: 'r1', type: 'reports', patches: [ noteTo('x') ] },
+      { id: 'm3', type: 'runs', patches: [ noteTo('x') ] },
+    ], as());
 
     expect(res.status).toBe(202);
-    expect(dbState.getItemsCalls).toHaveLength(1);
+    expect(dbState.getItemsCalls).toEqual([
+      { ids: [ 'm2', 'm3' ], type: 'runs', appId: 'app1' },
+      { ids: [ 'r1' ], type: 'reports', appId: 'app1' },
+    ]);
   });
 
   it('403s when the object does not exist at all', async () => {
     await serve(aclApp(ALLOW_OWN));
     dbState.getItemsResult = [];
 
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ noteTo('x') ] } ], as());
+
     // A 403 rather than a 404 — under a row constraint, "does not exist" and
     // "you may not see it" must be indistinguishable.
-    expect((await patch({ type: 'runs', patch: { op: 'replace', path: [ 'note' ], value: [ 'x' ] } }, as())).status)
-      .toBe(403);
+    expect(res.status).toBe(403);
+    expect(res.body.message).toBe('items[0]: Access denied');
   });
 });
 
-describe('DELETE /model/:id', () => {
+describe('DELETE /model', () => {
   beforeEach(() => {
     installApiStatics();
     installFakeRedis();
@@ -366,47 +477,227 @@ describe('DELETE /model/:id', () => {
 
   afterEach(async () => { await server.close(); });
 
-  it('publishes a delete to the writer', async () => {
+  it('publishes the items to the writer in one message', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    const res = await send('DELETE', '/model/m1', { type: 'runs' });
+    const res = await remove([ { id: 'm1', type: 'runs' }, { id: 'r1', type: 'reports' } ]);
 
     expect(res.status).toBe(202);
+    expect(mqState.published).toHaveLength(1);
     expect(mqState.published[0]).toMatchObject({
       queue: 'writer',
-      message: { event: 'model_deleted', data: { id: 'm1', type: 'runs', appId: 'app1' } },
+      message: { event: 'model_deleted', data: [ { id: 'm1', type: 'runs', appId: 'app1' }, { id: 'r1', type: 'reports', appId: 'app1' } ] },
     });
   });
 
-  it('404s a model the schema does not declare', async () => {
+  it('404s a model the schema does not declare, naming the item', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    expect((await send('DELETE', '/model/m1', { type: 'ghost' })).status).toBe(404);
+    const res = await remove([ { id: 'm1', type: 'ghost' } ]);
+
+    expect(res.status).toBe(404);
+    expect(res.body.message).toBe('items[0]: Model "ghost" not found in schema for the application "app1"');
     expect(mqState.published).toHaveLength(0);
   });
 
   it('refuses to delete a transient model', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    expect((await send('DELETE', '/model/m1', { type: 'pings' })).status).toBe(400);
+    const res = await remove([ { id: 'p1', type: 'pings' } ]);
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('items[0]: Model "pings" is transient (create-only) and cannot be deleted');
   });
 
   it('leaves the owner to the writer: a delete names no user', async () => {
     await serve(makeAuthApp({ schema: SCHEMA }));
 
-    await send('DELETE', '/model/m1', { type: 'runs' }, as());
+    await remove([ { id: 'm1', type: 'runs' } ], as());
 
     // Whoever asks for a delete needn't own the record. The writer reads the
     // stored owner back and puts it on the event subscribers get.
-    expect(mqState.published[0]!.message.data).not.toHaveProperty('userId');
+    expect(mqState.published[0]!.message.data[0]).not.toHaveProperty('userId');
   });
 
-  it('403s an object owned by someone else', async () => {
+  it('403s an object owned by someone else, naming it', async () => {
     await serve(aclApp(ALLOW_OWN));
-    await new NexxusModelFieldCache('m1', { userId: 'someone-else' }).save();
+    await new NexxusModelFieldCache('m1', { userId: 'u1' }).save();
+    await new NexxusModelFieldCache('m2', { userId: 'someone-else' }).save();
 
-    expect((await send('DELETE', '/model/m1', { type: 'runs' }, as())).status).toBe(403);
+    const res = await remove([ { id: 'm1', type: 'runs' }, { id: 'm2', type: 'runs' } ], as());
+
+    expect(res.status).toBe(403);
+    expect(res.body.message).toBe('items[1]: Access denied');
     expect(mqState.published).toHaveLength(0);
+  });
+});
+
+describe('Model writes — the items list', () => {
+  const ROUTES = [
+    { route: 'POST /model', method: 'POST', unit: 'items', item: (i: number) => ({ type: 'runs', note: `run ${i}` }) },
+    { route: 'PUT /model', method: 'PUT', unit: 'patches', item: (i: number) => ({ id: `m${i}`, type: 'runs', patches: [ noteTo('x') ] }) },
+    { route: 'DELETE /model', method: 'DELETE', unit: 'items', item: (i: number) => ({ id: `m${i}`, type: 'runs' }) },
+  ];
+  /** The routes whose items name a stored record. */
+  const BY_ID = ROUTES.slice(1);
+
+  const items = (count: number, item: (i: number) => unknown) => Array.from({ length: count }, (_, i) => item(i));
+
+  beforeEach(() => {
+    installApiStatics();
+    installFakeRedis();
+  });
+
+  afterEach(async () => { await server.close(); });
+
+  it.each(ROUTES)('$route refuses a missing, empty or non-array items list', async ({ method }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    for (const body of [ {}, { items: [] }, { items: { type: 'runs' } } ]) {
+      const res = await send(method, '/model', body);
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ error: 'InvalidParametersException', message: '"items" must be a non-empty array' });
+    }
+
+    expect(mqState.published).toHaveLength(0);
+  });
+
+  it.each(ROUTES)('$route refuses an item that is not an object', async ({ method, item }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send(method, '/model', { items: [ item(0), 'runs' ] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('items[1] must be an object');
+  });
+
+  it.each(ROUTES)('$route takes at most 20 $unit by default', async ({ method, unit, item }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    expect((await send(method, '/model', { items: items(20, item) })).status).toBe(202);
+
+    const res = await send(method, '/model', { items: items(21, item) });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(`A request takes at most 20 ${unit}, not 21`);
+    expect(mqState.published).toHaveLength(1);
+  });
+
+  it.each(ROUTES)('$route takes at most maxBatchSize $unit', async ({ method, item }) => {
+    setApiConfig({ maxBatchSize: 10 });
+    await serve(makeApp({ schema: SCHEMA }));
+
+    expect((await send(method, '/model', { items: items(10, item) })).status).toBe(202);
+    expect((await send(method, '/model', { items: items(11, item) })).status).toBe(400);
+  });
+
+  it('counts the patches of an update, whatever the number of items', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const ten = Array.from({ length: 10 }, () => noteTo('x'));
+
+    expect((await update([ { id: 'm1', type: 'runs', patches: ten }, { id: 'm2', type: 'runs', patches: ten } ])).status).toBe(202);
+
+    const res = await update([ { id: 'm1', type: 'runs', patches: ten }, { id: 'm2', type: 'runs', patches: [ ...ten, noteTo('y') ] } ]);
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('A request takes at most 20 patches, not 21');
+  });
+
+  it.each(BY_ID)('$route refuses the same id twice', async ({ method, item }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send(method, '/model', { items: [ item(1), item(2), item(1) ] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('items[2]: ID "m1" is already in items[0]');
+    expect(mqState.published).toHaveLength(0);
+  });
+
+  it.each(BY_ID)('$route requires each item to name its record', async ({ method, item }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    for (const id of [ undefined, '', 42 ]) {
+      const res = await send(method, '/model', { items: [ item(0), { ...item(1), id } ] });
+
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('items[1]: "id" must be a non-empty string');
+    }
+
+    expect(mqState.published).toHaveLength(0);
+  });
+});
+
+describe('Model writes — request ids', () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  const WRITES = [
+    { route: 'POST /model', method: 'POST', path: '/model', body: { items: [ { type: 'runs', note: 'x' } ] }, message: 'Model created successfully!' },
+    {
+      route: 'PUT /model', method: 'PUT', path: '/model',
+      body: { items: [ { id: 'm1', type: 'runs', patches: [ noteTo('x') ] } ] }, message: 'Model updated successfully!',
+    },
+    { route: 'DELETE /model', method: 'DELETE', path: '/model', body: { items: [ { id: 'm1', type: 'runs' } ] }, message: 'Model deleted successfully!' },
+  ];
+
+  beforeEach(() => {
+    installApiStatics();
+    installFakeRedis();
+  });
+
+  afterEach(async () => { await server.close(); });
+
+  it.each(WRITES)('$route answers 202 with the id it gave the request', async ({ method, path, body, message }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send(method, path, body);
+
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ message, requestId: expect.stringMatching(UUID) });
+  });
+
+  it.each(WRITES)('$route sends the request id, the token\'s device and the named connection as the origin', async ({ method, path, body }) => {
+    await serve(makeAuthApp({ schema: SCHEMA }));
+
+    const res = await send(method, path, body, { ...as(), 'nxx-connection-id': 'c1' });
+
+    expect(mqState.published[0]!.message.origin).toBe(`${res.body.requestId}|d1|c1`);
+  });
+
+  it.each(WRITES)('$route sends an origin with no device or connection when the request names none', async ({ method, path, body }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send(method, path, body);
+
+    expect(mqState.published[0]!.message.origin).toBe(`${res.body.requestId}||`);
+  });
+
+  it.each(WRITES)('$route rejects an nxx-connection-id that isn\'t a connection id', async ({ method, path, body }) => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send(method, path, body, { ...APP_ONLY, 'nxx-connection-id': 'c1|c2' });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ error: 'InvalidParametersException', message: 'Invalid nxx-connection-id header' });
+    expect(mqState.published).toHaveLength(0);
+  });
+
+  it('gives every request its own id', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const first = await create([ { type: 'runs', note: 'x' } ]);
+    const second = await create([ { type: 'runs', note: 'x' } ]);
+
+    expect(first.body.requestId).not.toBe(second.body.requestId);
+  });
+
+  it('sends the origin with a transient create too', async () => {
+    await serve(makeAuthApp({ schema: SCHEMA }));
+
+    const res = await create([ { type: 'pings', note: 'ping' } ], { ...as(), 'nxx-connection-id': 'c1' });
+
+    expect(mqState.published[0]).toMatchObject({ queue: 'transport-manager', message: { origin: `${res.body.requestId}|d1|c1` } });
   });
 });
 
@@ -640,7 +931,7 @@ describe('ModelRoute — route matching', () => {
   it('requires the application header on every route', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    for (const [ method, path ] of [ [ 'POST', '/model' ], [ 'POST', '/model/count' ], [ 'DELETE', '/model/m1' ] ]) {
+    for (const [ method, path ] of [ [ 'POST', '/model' ], [ 'POST', '/model/count' ], [ 'DELETE', '/model' ] ]) {
       expect((await send(method!, path!, { type: 'runs' }, {})).status).toBe(400);
     }
   });

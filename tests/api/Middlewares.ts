@@ -293,6 +293,10 @@ describe('RequestLoggerMiddleware', () => {
       app.use(RequestLoggerMiddleware as RequestHandler);
       app.get('/known', reached);
       app.get('/boom', (() => { throw new AccessDeniedException(); }) as RequestHandler);
+      app.post('/write', ((req, res) => {
+        (req as NexxusApiRequest).requestId = 'req-1';
+        res.status(202).json({});
+      }) as RequestHandler);
     });
   });
 
@@ -304,6 +308,18 @@ describe('RequestLoggerMiddleware', () => {
     // Logged from the response's `finish` event, so it lands after the client
     // already has its answer — poll rather than assume ordering.
     await waitFor(() => logger.has('info', /GET \/known - 200/));
+  });
+
+  it('carries the id a write request was given, and none on other requests', async () => {
+    await server.request('/write', { method: 'POST' });
+    await server.request('/known');
+
+    const line = (re: RegExp) => logger.entries.find(e => e.level === 'info' && re.test(e.message));
+
+    await waitFor(() => line(/POST \/write - 202/) !== undefined && line(/GET \/known - 200/) !== undefined);
+
+    expect(line(/POST \/write - 202/)!.attributes).toMatchObject({ requestId: 'req-1' });
+    expect(line(/GET \/known - 200/)!.attributes).not.toHaveProperty('requestId');
   });
 
   it('logs the FINAL status, not the one at entry', async () => {

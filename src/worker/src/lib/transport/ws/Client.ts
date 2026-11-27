@@ -11,7 +11,9 @@ import { NexxusBaseWorker } from '../../BaseWorker';
 import {
   NexxusTransportModelCreatedPayload,
   NexxusTransportModelDeletedPayload,
-  NexxusTransportModelUpdatedPayload
+  NexxusTransportModelUpdatedPayload,
+  NexxusTransportRequestCompletedPayload,
+  NexxusTransportRequestFailedPayload
 } from '@mayhem93/nexxus-core-lib';
 import { NexxusDevice } from '@mayhem93/nexxus-redis';
 
@@ -73,6 +75,10 @@ export type NexxusWsServerMessage = {
   model_created: NexxusTransportModelCreatedPayload;
   model_updated: NexxusTransportModelUpdatedPayload;
   model_deleted: NexxusTransportModelDeletedPayload;
+  /** To the connection that sent a write request: it went through, and subscribers were told. */
+  request_completed: NexxusTransportRequestCompletedPayload;
+  /** To the connection that sent a write request: it failed. */
+  request_failed: NexxusTransportRequestFailedPayload;
   error: {
     message: string;
     code?: string;

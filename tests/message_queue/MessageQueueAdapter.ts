@@ -57,7 +57,9 @@ class FakeMqAdapter extends NexxusMessageQueueAdapter<
   public delivers: Map<string, (delivery: NexxusMessageDelivery) => void> = new Map();
   /** What the base handed `doPublish`, decoded. */
   public published: Array<{ queue: string; message: unknown; metadata?: Record<string, any> }> = [];
-  /** Stands in for the broker's answer to a publish; resolves (confirms) when unset. */
+  /** What the base handed `doDeadLetter`, decoded. */
+  public deadLettered: Array<{ queue: string; message: unknown }> = [];
+  /** Stands in for the broker's answer to a publish or dead-letter; resolves (confirms) when unset. */
   public publishImpl: (() => Promise<void>) | null = null;
 
   protected async doConnect(): Promise<void> {
@@ -97,6 +99,12 @@ class FakeMqAdapter extends NexxusMessageQueueAdapter<
     if (this.publishImpl) await this.publishImpl();
 
     this.published.push({ queue: queueName, message: JSON.parse(content.toString()), metadata });
+  }
+
+  protected async doDeadLetter(queueName: string, content: Buffer): Promise<void> {
+    if (this.publishImpl) await this.publishImpl();
+
+    this.deadLettered.push({ queue: queueName, message: JSON.parse(content.toString()) });
   }
 
   public getBootstrapper(): never { return undefined as never; }
@@ -203,6 +211,37 @@ describe('publishMessage', () => {
 
     await expect(a.publishMessage('writer' as never, { event: 'model_created' } as never))
       .rejects.toThrow('Publishing "model_created" to "writer" failed: not confirmed within 0.05 s');
+  });
+});
+
+describe('deadLetterMessage', () => {
+  it('encodes the message, hands it to the broker as dead-lettered from the queue, and resolves once confirmed', async () => {
+    const a = track(makeAdapter());
+
+    await a.deadLetterMessage('writer' as never, { event: 'model_updated', data: [ { index: 2 } ] } as never);
+
+    expect(a.deadLettered).toEqual([ { queue: 'writer', message: { event: 'model_updated', data: [ { index: 2 } ] } } ]);
+    expect(a.published).toEqual([]);
+  });
+
+  it('turns a refusal into a NexxusMessageQueuePublishException naming the event and queue', async () => {
+    const a = track(makeAdapter());
+
+    a.publishImpl = () => Promise.reject(new Error('message nacked'));
+
+    const err = await a.deadLetterMessage('writer' as never, { event: 'model_updated' } as never).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(NexxusMessageQueuePublishException);
+    expect((err as Error).message).toBe('Dead-lettering "model_updated" from "writer" failed: message nacked');
+  });
+
+  it('gives up when no confirmation arrives within publishTimeout', async () => {
+    const a = track(makeAdapter({ publishTimeout: 0.05 }));
+
+    a.publishImpl = () => new Promise<void>(() => {});
+
+    await expect(a.deadLetterMessage('writer' as never, { event: 'model_updated' } as never))
+      .rejects.toThrow('Dead-lettering "model_updated" from "writer" failed: not confirmed within 0.05 s');
   });
 });
 
@@ -454,7 +493,7 @@ describe('delivery handling', () => {
     deliver(d);
 
     await vi.waitFor(() => expect(d.settled).toEqual([ 'ack' ]));
-    expect(received).toEqual([ { payload: { event: 'model_created', id: 'x' }, metadata: { tag: 1 } } ]);
+    expect(received).toEqual([ { payload: { event: 'model_created', id: 'x' }, metadata: { tag: 1 }, retriesLeft: 3 } ]);
   });
 
   it('dead-letters a payload that cannot be decoded, without running the handler', async () => {
@@ -547,6 +586,42 @@ describe('delivery handling', () => {
     expect(logger.has('warning', /\(retry \d of 3\)/)).toBe(false);
   });
 
+  it('tells each try how many retries are left', async () => {
+    const retriesLeft: Array<number | undefined> = [];
+    const { deliver } = await consuming(async m => {
+      retriesLeft.push(m.retriesLeft);
+
+      throw new Error('flaky');
+    });
+    const d = fakeDelivery();
+
+    deliver(d);
+
+    await vi.waitFor(() => expect(d.settled).toEqual([ 'deadLetter' ]));
+    expect(retriesLeft).toEqual([ 3, 2, 1, 0 ]);
+  });
+
+  it('does not count a failure while a service was down against the retries left', async () => {
+    let ready = false;
+    const retriesLeft: Array<number | undefined> = [];
+    const { deliver } = await consuming(async m => {
+      retriesLeft.push(m.retriesLeft);
+
+      if (!ready) {
+        throw new Error('db down');
+      }
+    }, {
+      isReady: () => ready,
+      waitUntilReady: () => { ready = true; return Promise.resolve(); }
+    });
+    const d = fakeDelivery();
+
+    deliver(d);
+
+    await vi.waitFor(() => expect(d.settled).toEqual([ 'ack' ]));
+    expect(retriesLeft).toEqual([ 3, 3 ]);
+  });
+
   it('leaves a delivery alone once its connection is gone', async () => {
     let finish: (() => void) | undefined;
     const { deliver } = await consuming(() => new Promise<void>(resolve => { finish = resolve; }));
@@ -570,6 +645,124 @@ describe('delivery handling', () => {
     deliver(d);
 
     await vi.waitFor(() => expect(logger.has('warning', /Could not settle a message from queue "stage1": channel closed/)).toBe(true));
+  });
+});
+
+/** Options for a handler that depends on no service, telling `onDeadLetter` about messages given up on. */
+const reportingTo = (onDeadLetter: NonNullable<NexxusConsumeOptions['onDeadLetter']>): NexxusConsumeOptions => ({
+  isReady: () => true,
+  waitUntilReady: () => Promise.resolve(),
+  onDeadLetter
+});
+
+describe('onDeadLetter', () => {
+  const failForGood = async (): Promise<never> => { throw new UnknownApplicationException('App not found'); };
+
+  it('is called once a terminal failure has been dead-lettered, with the message, the error and the cause', async () => {
+    const error = new UnknownApplicationException('App not found');
+    const d = fakeDelivery({ event: 'model_created', origin: 'r1|d1|c1' });
+    const calls: Array<{ args: unknown[]; settled: string[] }> = [];
+    const { deliver } = await consuming(async () => { throw error; }, reportingTo(async (...args) => {
+      calls.push({ args, settled: [ ...d.settled ] });
+    }));
+
+    deliver(d);
+
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.args).toEqual([
+      { payload: { event: 'model_created', origin: 'r1|d1|c1' }, metadata: { tag: 1 }, retriesLeft: 3 }, error, 'terminal'
+    ]);
+    // After the message was dead-lettered, not before.
+    expect(calls[0]!.settled).toEqual([ 'deadLetter' ]);
+  });
+
+  it('is called once, after the last retry, when the retries run out', async () => {
+    const onDeadLetter = vi.fn<NonNullable<NexxusConsumeOptions['onDeadLetter']>>(async () => {});
+    const handler = vi.fn(async () => { throw new Error('flaky'); });
+    const { deliver } = await consuming(handler, reportingTo(onDeadLetter));
+
+    deliver(fakeDelivery());
+
+    await vi.waitFor(() => expect(onDeadLetter).toHaveBeenCalledTimes(1));
+    expect(handler).toHaveBeenCalledTimes(4);
+    expect(onDeadLetter).toHaveBeenCalledWith(
+      { payload: { event: 'model_created' }, metadata: { tag: 1 }, retriesLeft: 0 }, expect.objectContaining({ message: 'flaky' }), 'retries_exhausted'
+    );
+  });
+
+  it('is not called for a message that is acked, or that could not be decoded', async () => {
+    const onDeadLetter = vi.fn<NonNullable<NexxusConsumeOptions['onDeadLetter']>>(async () => {});
+    const { deliver } = await consuming(async () => {}, reportingTo(onDeadLetter));
+    const acked = fakeDelivery();
+    const garbled = fakeDelivery(undefined, Buffer.from('not json'));
+
+    deliver(acked);
+    deliver(garbled);
+
+    await vi.waitFor(() => {
+      expect(acked.settled).toEqual([ 'ack' ]);
+      expect(garbled.settled).toEqual([ 'deadLetter' ]);
+    });
+    await tick(10);
+    expect(onDeadLetter).not.toHaveBeenCalled();
+  });
+
+  it('is not called when dead-lettering the message fails', async () => {
+    const onDeadLetter = vi.fn<NonNullable<NexxusConsumeOptions['onDeadLetter']>>(async () => {});
+    const { deliver } = await consuming(failForGood, reportingTo(onDeadLetter));
+    const d = fakeDelivery();
+
+    d.deadLetter = () => { throw new Error('channel closed'); };
+    deliver(d);
+
+    await vi.waitFor(() => expect(logger.has('warning', /Could not settle a message from queue "stage1": channel closed/)).toBe(true));
+    expect(onDeadLetter).not.toHaveBeenCalled();
+  });
+
+  it('is not called for a message whose connection went away before it failed', async () => {
+    const onDeadLetter = vi.fn<NonNullable<NexxusConsumeOptions['onDeadLetter']>>(async () => {});
+    const d = fakeDelivery();
+    const { deliver } = await consuming(async () => {
+      d.live = false;
+
+      return failForGood();
+    }, reportingTo(onDeadLetter));
+
+    deliver(d);
+    await tick(10);
+
+    expect(d.settled).toEqual([]);
+    expect(onDeadLetter).not.toHaveBeenCalled();
+  });
+
+  it('logs a rejection, and the message stays dead-lettered', async () => {
+    const { deliver } = await consuming(failForGood, reportingTo(async () => { throw new Error('publish failed'); }));
+    const d = fakeDelivery();
+
+    deliver(d);
+
+    await vi.waitFor(() => expect(
+      logger.has('error', /onDeadLetter failed for message "model_created" from queue "stage1": publish failed/)
+    ).toBe(true));
+    expect(d.settled).toEqual([ 'deadLetter' ]);
+  });
+
+  it('is waited for by stopConsuming', async () => {
+    let finish: (() => void) | undefined;
+    const { a, deliver } = await consuming(failForGood, reportingTo(() => new Promise<void>(resolve => { finish = resolve; })));
+    let stopped = false;
+
+    deliver(fakeDelivery());
+    await vi.waitFor(() => expect(finish).toBeDefined());
+
+    const stopping = a.stopConsuming(5_000).then(() => { stopped = true; });
+
+    await tick(10);
+    expect(stopped).toBe(false);
+
+    finish!();
+    await stopping;
+    expect(stopped).toBe(true);
   });
 });
 

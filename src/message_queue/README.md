@@ -66,6 +66,7 @@ abstract class NexxusMessageQueueAdapter<
 - `pauseConsuming()` / `resumeConsuming()` — idempotent gates over all consumers.
 - `stopConsuming(timeoutMs = 10000)` — stops for good ahead of shutdown: cancels every consumer, hands back messages waiting for a retry, and waits up to `timeoutMs` for messages being processed. Safe to call more than once.
 - `publishMessage(queue, message, metadata?)` — encodes the message and hands it to `doPublish`. Resolves once the broker confirms it; throws a `NexxusMessageQueuePublishException` when there's no connection, the broker refuses it, the connection goes first, or no confirmation arrives within `publishTimeout` seconds.
+- `deadLetterMessage(queue, message)` — encodes the message and hands it to `doDeadLetter`, to dead-letter it as a message given up on from `queue`. Resolves and throws like `publishMessage`.
 - `serializePayload()` / `deserializePayload()` — JSON encode/decode plus optional compression, on both paths.
 
 **A concrete adapter implements** the small broker-specific surface:
@@ -78,6 +79,7 @@ abstract class NexxusMessageQueueAdapter<
 | `doConsume(queue, deliver)` | Start a broker consumer that hands each message to `deliver` as a `NexxusMessageDelivery`; track whatever handle is needed to cancel it. |
 | `doCancelAll()` | Cancel all active consumers (for pause); swallow per-consumer errors. |
 | `doPublish(queue, content, metadata?)` | Send the encoded bytes. Resolve once the broker confirms the message; reject when it refuses it or the connection goes first, and at once when there's no connection. |
+| `doDeadLetter(queue, content)` | Send the encoded bytes to wherever `queue` dead-letters to. Resolve and reject like `doPublish`. |
 | `queueExists` / `createVolatileQueue` / `deleteQueue` | Support the per-slot volatile queues transport workers claim. A volatile queue goes with the connection that declared it. |
 | `getBootstrapper(options)` | Return this adapter's `NexxusMessageQueueBootstrapper`. |
 | `reconnectDelayMs` | The retry interval the base's loop uses. |
@@ -91,7 +93,8 @@ abstract class NexxusMessageQueueAdapter<
 // broker confirms the message; throws a NexxusMessageQueuePublishException otherwise.
 await mq.publishMessage('writer', {
   event: 'model_created',
-  data: appModel.getData(),
+  data: [ appModel.getData() ],
+  origin: origin.toString(), // the write request it comes from (a NexxusRequestOrigin)
 });
 
 // Consume — register once; the base restores it across reconnects.
@@ -102,6 +105,8 @@ await mq.consumeMessages('writer', async (message) => {
   // The services the handler needs. Optional: without them, every failure counts.
   isReady: () => database.isUp(),
   waitUntilReady: () => database.whenUp(),
+  // Optional: called once a message has been dead-lettered.
+  onDeadLetter: async (message, error, cause) => { /* cause: 'terminal' | 'retries_exhausted' */ },
 });
 
 // Gate consumption (e.g. a worker whose database dropped)
@@ -127,10 +132,12 @@ The base settles every message it hands a handler:
 | throws anything else | retried after 1 s, 2 s and 4 s, then dead-lettered |
 | throws while `isReady()` is false | held until `waitUntilReady()` resolves, then retried; the failure doesn't count as a retry |
 
+- The message handed to the handler has `retriesLeft`: how many more times it's tried if this try fails, `0` on its last try. A failure while `isReady()` is false doesn't use one up.
 - A payload that can't be decoded is dead-lettered without reaching the handler.
 - A message waiting for a retry when `stopConsuming()` is called goes back to its queue.
 - Dead-lettered means the broker moves it to the queue's dead-letter queue, or drops it from a queue that has none.
 - Each retry and each dead-lettering is logged with the queue, the event and the error.
+- `onDeadLetter(message, error, cause)`, when passed to `consumeMessages`, is called once a message has been dead-lettered, with its last error. `cause` is `terminal` (dead-lettered at once) or `retries_exhausted`. It isn't called for a payload that couldn't be decoded, nor when the broker didn't take the dead-lettering. `stopConsuming()` waits for it, and a rejection from it is logged.
 
 ---
 
@@ -138,37 +145,58 @@ The base settles every message it hands a handler:
 
 Payloads live in core (`@mayhem93/nexxus-core-lib`) and are keyed to queues by type. The three hops of the base pipeline:
 
-**`writer` queue** — `NexxusWriterPayload`:
+**`writer` queue** — `NexxusWriterPayload`. A message carries the records of one write request in `data`. From the API, a record's place in `data` is its place in the request's `items`:
 
 ```typescript
-{ event: 'model_created', data: INexxusAppModel }
-{ event: 'model_updated', data: NexxusJsonPatchInternal[] }               // one entry per patch
-{ event: 'model_deleted', data: { id, type, appId } }
+{ event: 'model_created', data: INexxusAppModel[], origin: string }
+{ event: 'model_updated', data: Array<{ id, type, appId, patches: Array<{ op, path, value }> }>, origin: string }  // patches applied in order, as one write
+{ event: 'model_deleted', data: Array<{ id, type, appId }>, origin: string }
 ```
 
-**`transport-manager` queue** — `NexxusTransportManagerPayload`. Same events. On an application with users, the Writer adds the record's stored owner as `userId` — on each update patch's `metadata`, and on a delete's `data`. Each update patch also carries the post-write partial model the Writer produced, and a delete carries the record's filterable fields as they were before it, in `data.partialModel`:
+`origin` is `requestId|deviceId|connectionId`: the write request the message comes from, and the device and connection that sent it, empty when it came without them. `NexxusRequestOrigin` reads and writes it.
+
+**`transport-manager` queue** — `NexxusTransportManagerPayload`. Same events, with the same `origin`, carrying the records the Writer wrote:
+
+- An updated record carries its stored owner as `userId`, its `version` after the write, its `patches`, and the post-write partial model the Writer produced, in `partialModel`.
+- A deleted record carries its stored owner, and its filterable fields as they were before the delete, in `partialModel`.
+- `items` lists the places in the request of the records in `data`, when they aren't all of it.
 
 ```typescript
 {
   event: 'model_updated',
-  data: Array<{ op, path, value, metadata: { …, partialModel: Partial<INexxusAppModel> } }>
+  data: Array<{ id, type, appId, userId, version, patches: Array<{ op, path, value }>, partialModel: Partial<INexxusAppModel> }>,
+  items?: number[],
+  origin: string
 }
 ```
 
-**Transport queues** (`<transport>_<n>`) — `NexxusTransportWorkerPayload`, identical across every transport so each adapter just re-encodes `data` into its own wire format:
+A write request with items that failed gets a `request_failed`, for the connection that sent it. The Writer publishes it to `transport-manager`, which passes it on to the transport holding that connection, and sends its own, with `not_notified`, for a message it dead-letters. It carries one `reason` and `message` when every item of the request failed with the same ones, and otherwise each failed item, by its place in the request:
+
+```typescript
+{ event: 'request_failed', origin: string, reason: 'not_found' | 'invalid' | 'error' | 'not_notified', message: string }
+{ event: 'request_failed', origin: string, items: Array<{ index: number, reason, message: string }> }
+```
+
+Only the base pipeline carries `request_failed`: Writer → Transport Manager → transport. Custom pipelines don't yet.
+
+**Transport queues** (`<transport>_<n>`) — `NexxusTransportWorkerPayload`, identical across every transport so each adapter just re-encodes the events into its own wire format:
 
 ```typescript
 {
   event: 'device_message',
   recipients: Array<{ deviceId, connectionId }>,  // who to deliver to
-  data: {                              // model_created | model_updated | model_deleted
+  events: Array<{                      // model_created | model_updated | model_deleted, in the request's order
     event: 'model_updated',
     model: { id, type, appId, userId, version },  // version drives client gap-detection
     patches: Array<{ op, path, value }>,
     metadata: { channels: string[] }              // matched subscription channels
-  }
+  }>,
+  origin?: string,                     // on the message for the connection that sent the request
+  items?: number[]                     // with origin: the places of the items that went through, when not all did
 }
 ```
+
+The transport sends each recipient every event, in order. It tells the connection `origin` names that its items went through, naming `items` when the message has them. When no other message reaches that connection, its transport gets one with no recipients and no events, carrying the `origin`. A `request_failed` reaches the transport as published to `transport-manager`.
 
 Two more events close connections. The API sends `device_logout` to each transport a logged-out device has a connection on; a transport sends `connection_evicted` to the transport holding a connection it evicted, already torn down, to keep a device within its connection cap:
 
@@ -259,6 +287,7 @@ The RabbitMQ adapter declares `NXX_`-prefixed, typed env vars: `NXX_MQ_HOST` (st
 - **Consumer tags** are tracked per queue so consumers can be cancelled for `pauseConsuming` and re-registered on reconnect.
 - **Prefetch** caps the unacknowledged messages a consumer holds (`prefetch`, default 10). Without one, RabbitMQ hands a consumer every ready message at once.
 - **Dead-lettering is a reject without requeue.** The bootstrapper's policy routes a rejected stage message to `<stage>.dlq`; the per-slot transport queues have no dead-letter queue, so there the same reject drops it.
+- **`deadLetterMessage` publishes to the `deadLetters` exchange**, with the queue's name as the routing key, so the message lands in `<queue>.dlq` too. In place of the broker's `x-death`, it carries the headers `nexxus-dead-lettered-from` (the queue) and `nexxus-dead-lettered-at` (when, as an ISO 8601 date).
 - **Settled on the channel it arrived on.** A message whose channel has closed is left alone: the broker has already requeued it.
 - **Persistent publishes on a confirm channel.** The broker acknowledges every message; one it refuses, or one still unconfirmed when the channel closes, fails its publish. The content-type reflects whether the body is compressed.
 

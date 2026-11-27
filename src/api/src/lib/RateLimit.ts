@@ -23,8 +23,8 @@ export type NexxusApiRateLimitedRoute =
   | 'POST /model/count'
   | 'POST /model/{type}/search'
   | 'GET /model/{id}'
-  | 'PUT /model/{id}'
-  | 'DELETE /model/{id}'
+  | 'PUT /model'
+  | 'DELETE /model'
   | 'POST /subscription'
   | 'DELETE /subscription';
 
@@ -71,8 +71,8 @@ export class NexxusApiRateLimit {
     'POST /model/count': 120,
     'POST /model/{type}/search': 90,
     'GET /model/{id}': 240,
-    'PUT /model/{id}': 90,
-    'DELETE /model/{id}': 60,
+    'PUT /model': 90,
+    'DELETE /model': 60,
     'POST /subscription': 60,
     'DELETE /subscription': 60
   };

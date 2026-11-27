@@ -32,6 +32,7 @@ import {
   NexxusMessageQueueAdapter,
   NexxusMessageQueueAdapterEvents,
   NexxusQueueMessage,
+  NexxusDeadLetterCause,
   NexxusRabbitMq
 } from '@mayhem93/nexxus-message-queue-lib';
 import { NexxusRedis } from '@mayhem93/nexxus-redis';
@@ -396,7 +397,8 @@ export abstract class NexxusBaseWorker<
     // instead of using up its retries on the outage.
     await NexxusBaseWorker.messageQueue.consumeMessages(this.queueName, this.processMessage.bind(this) as any, {
       isReady: () => this.isAvailable,
-      waitUntilReady: () => this.waitUntilAllConnected()
+      waitUntilReady: () => this.waitUntilAllConnected(),
+      onDeadLetter: this.onDeadLetter.bind(this)
     });
 
     this.initialized = true;
@@ -637,6 +639,21 @@ export abstract class NexxusBaseWorker<
    * `error` and stays paused. Default: no-op.
    */
   protected beforeResume(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  /**
+   * Hook called once a message from this worker's queue has been dead-lettered:
+   * `processMessage` failed with a terminal error (`cause` is `'terminal'`), or
+   * kept failing until its retries ran out (`'retries_exhausted'`). `error` is
+   * its last error. Not called on retries, nor for a message that couldn't be
+   * decoded. Default: no-op.
+   */
+  protected onDeadLetter(
+    _message: NexxusQueueMessage<TPayload>,
+    _error: unknown,
+    _cause: NexxusDeadLetterCause
+  ): Promise<void> {
     return Promise.resolve();
   }
 

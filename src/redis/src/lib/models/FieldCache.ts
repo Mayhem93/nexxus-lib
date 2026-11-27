@@ -69,27 +69,46 @@ export class NexxusModelFieldCache {
   ): Promise<Record<string, unknown> | null> {
     const redis = NexxusRedis.instance.getClient();
     const key = NexxusModelFieldCache.getKey(modelId);
-    const out: Record<string, unknown> = {};
 
-    if (fields && fields.length > 0) {
-      const values = await redis.hmGet(key, fields);
-
-      fields.forEach((field, i) => {
-        const raw = values[i];
-
-        if (raw !== null && raw !== undefined) {
-          out[field] = JSON.parse(raw as string);
-        }
-      });
-    } else {
-      const all = await redis.hGetAll(key);
-
-      for (const [field, raw] of Object.entries(all)) {
-        out[field] = JSON.parse(raw as string);
-      }
+    if (!fields || fields.length === 0) {
+      return NexxusModelFieldCache.decode(await redis.hGetAll(key));
     }
 
+    const values = await redis.hmGet(key, fields);
+    const out: Record<string, unknown> = {};
+
+    fields.forEach((field, i) => {
+      const raw = values[i];
+
+      if (raw !== null && raw !== undefined) {
+        out[field] = JSON.parse(raw as string);
+      }
+    });
+
     return Object.keys(out).length === 0 ? null : out;
+  }
+
+  /**
+   * Read the whole cached projection of each object, keyed by id: `null` for
+   * one with nothing cached. One read per object, all sent at once: a cluster
+   * refuses a command whose keys live on different nodes.
+   */
+  public static async getMany(modelIds: Array<string>): Promise<Map<string, Record<string, unknown> | null>> {
+    const redis = NexxusRedis.instance.getClient();
+    const all = await Promise.all(modelIds.map(id => redis.hGetAll(NexxusModelFieldCache.getKey(id))));
+
+    return new Map(modelIds.map((id, i) => [ id, NexxusModelFieldCache.decode(all[i]!) ]));
+  }
+
+  /** A cached projection as read from its HASH, or `null` when the HASH is empty or gone. */
+  private static decode(raw: Record<string, unknown>): Record<string, unknown> | null {
+    const entries = Object.entries(raw);
+
+    if (entries.length === 0) {
+      return null;
+    }
+
+    return Object.fromEntries(entries.map(([ field, value ]) => [ field, JSON.parse(value as string) ]));
   }
 
   /** Delete the whole cache entry for an object (e.g. on object deletion). */

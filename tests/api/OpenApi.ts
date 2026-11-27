@@ -157,7 +157,7 @@ describe('openapi.yaml', () => {
         .map(method => `${method.toUpperCase()} ${p}`));
 
     expect(documented.sort()).toEqual([
-      'DELETE /model/{id}',
+      'DELETE /model',
       'DELETE /subscription',
       'GET /',
       'GET /auth/{strategy}/callback',
@@ -175,7 +175,7 @@ describe('openapi.yaml', () => {
       'POST /subscription',
       'POST /user/register',
       'PUT /device',
-      'PUT /model/{id}',
+      'PUT /model',
       'PUT /user',
     ]);
   });

@@ -88,8 +88,9 @@ const total = await db.countItems({ type: 'task', appId: 'app-123' });
 
 - `getItems`, `updateItems` and `deleteItems` answer **every id they were asked about**: the result, or `null` when the item doesn't exist.
 - An item that fails for any other reason makes the call throw a `NexxusDatabaseItemsFailedException`, listing each failed id and why in `failures`.
-- That exception is `terminal` when the database refused the data itself, so retrying can't help; otherwise it's worth retrying. A queue consumer dead-letters a terminal failure at once and retries the rest.
-- `createItems` has nothing to miss: it resolves when every item is written, and throws the same exception otherwise.
+- An item that fails doesn't stop the others: the call still goes through for them, and the exception's `results` holds what the call would have answered for them.
+- That exception is `terminal` when the database refused the data itself, so retrying can't help; otherwise it's worth retrying. Each entry in `failures` has its own `terminal`. A queue consumer dead-letters a terminal failure at once and retries the rest.
+- `createItems` has nothing to miss: it resolves when every item is written, and throws the same exception otherwise, with an empty `results`. It sets the version of every app model it wrote, either way.
 - `createItems` never replaces a stored item. An id that is already stored fails, terminal, with `alreadyExists` set on its entry in `failures` and, when every failure is one, on the exception.
 
 ---
@@ -208,8 +209,8 @@ Anything a service requires but no provider supplies fails validation against th
 
 - **Index-per-type, per-app layout** — `nxx-application` and `nxx-setting` are deployment-scoped; app data lives in `nxx-app-<appId>-<modelType>` (and `nxx-app-<appId>-user` when auth is enabled). The document `type` is expressed by the index it lives in rather than a filtered field.
 - **Explicit, analyzer-free mappings** declared by the bootstrapper (see above), with dynamic templates enforcing the same policy for open subtrees.
-- **Scripted bulk updates** — a document's patches merge into one painless script so `_version` bumps once; conflicts use `retry_on_conflict`. That `_version` becomes the model's `version`, returned by `getItems` and by app-model searches, which ask Elasticsearch for each hit's version.
-- **Per-item results from bulk and mget** — a 404 (no such document, or no such index yet) is `null`; a 400 (a document or script Elasticsearch refused) is a terminal failure; anything else (overloaded, a read-only index, a lasting version conflict) is retryable. `deleteItems` with `returnFields` reads them with one `mget` before the bulk delete.
+- **Scripted bulk updates** — a document's patches merge into one painless script, in order, so `_version` bumps once; conflicts use `retry_on_conflict`. That `_version` becomes the model's `version`, returned by `getItems` and by app-model searches, which ask Elasticsearch for each hit's version. A document whose patches hold nothing a script can apply fails, terminal, and the others are still updated.
+- **Per-item results from bulk and mget** — a 404 (no such document, or no such index yet) is `null`; a 400 (a document or script Elasticsearch refused) is a terminal failure; anything else (overloaded, a read-only index, a lasting version conflict) is retryable. `deleteItems` with `returnFields` reads them with one `mget` before the bulk delete; a document that read fails for is left out of the delete, and fails.
 - **Reactive liveness** — `connect()` retries until ES answers, then a background ping loop (relaxed while connected, aggressive while down) flips the `connect`/`disconnect` events the API listens on.
 - **Write visibility** — app-model writes don't force a refresh; built-in model writes wait for one, so control-plane reads are immediately consistent.
 
@@ -222,7 +223,7 @@ Anything a service requires but no provider supplies fails validation against th
 - **`NexxusElasticsearchDb`** — built-in Elasticsearch adapter.
 - **`NexxusElasticsearchDbBootstrapper`** — built-in ES bootstrapper (index + mapping creation).
 - **`NexxusDatabaseException`** — base of the adapter error types.
-- **`NexxusDatabaseItemsFailedException`** — items that failed for a reason other than not existing; `failures` lists each id and why, and `terminal` is set when retrying can't help. See [Results and failures](#results-and-failures).
+- **`NexxusDatabaseItemsFailedException`** — items that failed for a reason other than not existing; `failures` lists each id and why, `results` what the call answered for the other items, and `terminal` is set when retrying can't help. See [Results and failures](#results-and-failures).
 
 ---
 

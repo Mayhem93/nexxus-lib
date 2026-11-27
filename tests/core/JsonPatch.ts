@@ -55,6 +55,10 @@ describe('NexxusJsonPatch constructor', () => {
       .toThrow(/Path and value arrays must have the same length/);
   });
 
+  it('rejects a path that is not a string', () => {
+    expect(() => makePatch({ path: ['title', 5 as never], value: ['x', 'y'] })).toThrow(/Patch paths must be strings/);
+  });
+
   it('requires a string metadata.type', () => {
     expect(() => makePatch({ metadata: { id: 'o', appId: 'a' } as never })).toThrow(/must include type/);
     expect(() => makePatch({ metadata: { type: 5, id: 'o', appId: 'a' } as never })).toThrow(/must include type/);

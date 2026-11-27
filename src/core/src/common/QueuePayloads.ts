@@ -1,44 +1,128 @@
 import { INexxusAppModel } from '../models/AppModel';
-import { NexxusJsonPatchInternal, NexxusJsonPatchMetadata } from '../common/JsonPatch';
+import { NexxusJsonPatchOperation } from '../common/JsonPatch';
 
 export interface NexxusBaseQueuePayload {
   event: string;
   [key: string]: any;
 }
 
-export type NexxusModelCreatedPayload = { event: 'model_created'; data: INexxusAppModel; };
-export type NexxusModelUpdatedPayload = { event: 'model_updated'; data: Array<NexxusJsonPatchInternal>; };
+/*
+ * Every `model_*` message carries `origin`: the write request it comes from,
+ * and the connection that sent it (see `NexxusRequestOrigin`). Its `data`
+ * holds the request's records: as the API sends them, a record's place in
+ * `data` is its place in the request's `items`.
+ */
+
+/** Which record: its id, model type and application. */
+export type NexxusModelIdentity = { id: string; type: string; appId: string; };
+
+/** A record to update, and its patches: applied in order, as one write. */
+export type NexxusModelUpdatedRecord = NexxusModelIdentity & { patches: Array<NexxusJsonPatchOperation>; };
+
+export type NexxusModelCreatedPayload = { event: 'model_created'; data: Array<INexxusAppModel>; origin: string; };
+export type NexxusModelUpdatedPayload = { event: 'model_updated'; data: Array<NexxusModelUpdatedRecord>; origin: string; };
+export type NexxusModelDeletedPayload = { event: 'model_deleted'; data: Array<NexxusModelIdentity>; origin: string; };
 
 export type NexxusModelDeletedData = Pick<INexxusAppModel, 'id' | 'type' | 'appId' | 'userId'>;
-export type NexxusModelDeletedPayload = { event: 'model_deleted'; data: NexxusModelDeletedData; };
 
 // Built-in worker payloads
 export type NexxusWriterPayload = NexxusModelCreatedPayload | NexxusModelUpdatedPayload | NexxusModelDeletedPayload;
 
-export type NexxusTransportManagerJsonPatch = Omit<NexxusJsonPatchInternal, 'metadata'> & {
-  metadata: NexxusJsonPatchMetadata & { partialModel: Partial<INexxusAppModel> };
+/*
+ * What reaches the Transport Manager: the records the Writer wrote, or a
+ * transient model's records straight from the API. `items` lists the places in
+ * the request's `items` of the ones written, when they aren't all of them.
+ */
+
+/**
+ * A record as the Writer updated it: its stored owner, its version after the
+ * write, and its patches, the request's then the one setting `updatedAt`.
+ * `partialModel` holds the fields read back after the write, for testing
+ * filtered subscriptions; it doesn't reach clients.
+ */
+export type NexxusTransportManagerUpdatedRecord = NexxusModelIdentity & Pick<INexxusAppModel, 'userId' | 'version'> & {
+  patches: Array<NexxusJsonPatchOperation>;
+  partialModel: Partial<INexxusAppModel>;
 };
+
+/**
+ * A record as the Writer deleted it: its stored owner, and `partialModel`, its
+ * filterable fields as they were just before the delete, for testing filtered
+ * subscriptions; it doesn't reach clients.
+ */
+export type NexxusTransportManagerDeletedRecord = NexxusModelIdentity & Pick<INexxusAppModel, 'userId'> & {
+  partialModel: Partial<INexxusAppModel>;
+};
+
+export type NexxusTransportManagerModelCreatedPayload = {
+  event: 'model_created';
+  data: Array<INexxusAppModel>;
+  items?: Array<number>;
+  origin: string;
+}
 
 export type NexxusTransportManagerModelUpdatedPayload = {
   event: 'model_updated';
-  data: Array<NexxusTransportManagerJsonPatch>;
+  data: Array<NexxusTransportManagerUpdatedRecord>;
+  items?: Array<number>;
+  origin: string;
+}
+
+export type NexxusTransportManagerModelDeletedPayload = {
+  event: 'model_deleted';
+  data: Array<NexxusTransportManagerDeletedRecord>;
+  items?: Array<number>;
+  origin: string;
 }
 
 /**
- * A delete as the Writer passes it on: `userId` is the stored owner, and
- * `partialModel` holds the record's filterable fields as they were just before
- * the delete. `partialModel` is only for testing filtered subscriptions; it
- * doesn't reach clients.
+ * Why a write request failed:
+ *
+ *   - `not_found`: the record to update or delete doesn't exist
+ *   - `invalid`: the request can't be carried out, however often it's retried
+ *   - `error`: it kept failing until its retries ran out
+ *   - `not_notified`: the write is stored, but subscribers weren't told about it
  */
-export type NexxusTransportManagerModelDeletedPayload = {
-  event: 'model_deleted';
-  data: NexxusModelDeletedData & { partialModel: Partial<INexxusAppModel> };
-}
+export type NexxusRequestFailureReason = 'not_found' | 'invalid' | 'error' | 'not_notified';
+
+/**
+ * One item of a write request that failed: its place in the request's
+ * `items`, why it failed, and `message`, what went wrong in words fit for the
+ * client.
+ */
+export type NexxusRequestFailedItem = {
+  index: number;
+  reason: NexxusRequestFailureReason;
+  message: string;
+};
+
+/**
+ * How a write request failed: `reason` and `message` when all of it failed
+ * for the same reason; otherwise `items`, the items that failed, each with its
+ * own.
+ */
+export type NexxusRequestFailure =
+  | { reason: NexxusRequestFailureReason; message: string; items?: never; }
+  | { items: Array<NexxusRequestFailedItem>; reason?: never; message?: never; };
+
+/**
+ * A write request failed, in part or whole. `origin` names the request and the
+ * connection that sent it (see `NexxusRequestOrigin`).
+ *
+ * The Writer sends it to the Transport Manager, which also sends its own when
+ * it gives up on telling subscribers about a change. The Transport Manager
+ * routes each to the transport holding the connection, which tells it.
+ *
+ * Only the main pipeline carries it: Writer → Transport Manager → transport.
+ * Support for customizable pipelines comes later.
+ */
+export type NexxusRequestFailedPayload = { event: 'request_failed'; origin: string; } & NexxusRequestFailure;
 
 export type NexxusTransportManagerPayload =
-  | NexxusModelCreatedPayload
+  | NexxusTransportManagerModelCreatedPayload
   | NexxusTransportManagerModelUpdatedPayload
-  | NexxusTransportManagerModelDeletedPayload;
+  | NexxusTransportManagerModelDeletedPayload
+  | NexxusRequestFailedPayload;
 
 /**
  * Metadata for transport-bound model events (create/update/delete alike).
@@ -47,6 +131,8 @@ export type NexxusTransportManagerPayload =
  */
 export interface NexxusTransportMetadata {
   channels: Array<string>;
+  /** On the event sent to the connection that sent the write request: the request's id. */
+  requestId?: string;
 }
 
 /**
@@ -82,9 +168,15 @@ export type NexxusTransportModelUpdatedPayload = {
    * request a fresh GET if there's a gap, ignore if it's already been applied.
    */
   model: Pick<INexxusAppModel, 'id' | 'type' | 'appId' | 'userId' | 'version'>;
-  patches: Array<Omit<NexxusJsonPatchInternal, 'metadata'>>;
+  patches: Array<NexxusJsonPatchOperation>;
   metadata: NexxusTransportMetadata;
 };
+
+/** A model event, as a transport sends it to a connection. */
+export type NexxusTransportModelEventPayload =
+  | NexxusTransportModelCreatedPayload
+  | NexxusTransportModelUpdatedPayload
+  | NexxusTransportModelDeletedPayload;
 
 /** One connection of a device, as a transport message addresses it. */
 export type NexxusTransportRecipient = {
@@ -93,15 +185,55 @@ export type NexxusTransportRecipient = {
 };
 
 /**
- * Deliver a model event to connections. The shape is identical across transports;
- * each transport translates the inner `data` into its own wire format inside its
- * `sendToConnection` implementation.
+ * Deliver model events to connections: every recipient gets all of `events`,
+ * in order. The shape is identical across transports; each transport
+ * translates the events into its own wire format inside its `sendToConnection`
+ * implementation.
  */
 export type NexxusTransportDeviceMessagePayload = {
   event: 'device_message';
   recipients: Array<NexxusTransportRecipient>;
-  data: NexxusTransportModelCreatedPayload | NexxusTransportModelUpdatedPayload | NexxusTransportModelDeletedPayload;
+  /** The changes of one write request, in the request's order. */
+  events: Array<NexxusTransportModelEventPayload>;
+  /**
+   * The write request the changes come from (see `NexxusRequestOrigin`), on the
+   * message for the connection that sent it. That connection's transport tells
+   * it the request succeeded, after its events. When none of the changes reach
+   * the connection, the Transport Manager sends one with no recipients and no
+   * events, just for this.
+   */
+  origin?: string;
+  /**
+   * With `origin`: the places in the request's `items` of the changes that went
+   * through, when they aren't all of it.
+   */
+  items?: Array<number>;
 };
+
+/**
+ * Sent to the connection that sent a write request, once the request went
+ * through and its changes' subscribers were told. `items` lists the places in
+ * the request's `items` of the changes that went through, when they aren't all
+ * of it; the others are named by a `request_failed`.
+ */
+export type NexxusTransportRequestCompletedPayload = {
+  event: 'request_completed';
+  requestId: string;
+  items?: Array<number>;
+};
+
+/** Sent to the connection that sent a write request that failed, in part or whole. */
+export type NexxusTransportRequestFailedPayload = { event: 'request_failed'; requestId: string; } & NexxusRequestFailure;
+
+/**
+ * What a transport sends one connection: a model event, or how a write request
+ * the connection sent ended. Each transport translates it into its own wire
+ * format.
+ */
+export type NexxusTransportConnectionPayload =
+  | NexxusTransportModelEventPayload
+  | NexxusTransportRequestCompletedPayload
+  | NexxusTransportRequestFailedPayload;
 
 /**
  * These devices' sessions were ended by logout: drop every connection they have
@@ -131,7 +263,8 @@ export type NexxusTransportConnectionEvictedPayload = {
 export type NexxusTransportWorkerPayload =
   | NexxusTransportDeviceMessagePayload
   | NexxusTransportDeviceLogoutPayload
-  | NexxusTransportConnectionEvictedPayload;
+  | NexxusTransportConnectionEvictedPayload
+  | NexxusRequestFailedPayload;
 
 // Map of built-in queue names to their payloads
 export interface NexxusBuiltInQueuePayloadMap {

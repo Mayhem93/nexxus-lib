@@ -89,25 +89,36 @@ export class NexxusApiAcl {
   }
 
   /**
-   * Load the condition-key attributes for an existing object so a write
-   * (`update`/`delete`) can be row-checked without a full read path. Prefers the
-   * Redis field cache (populated by the writer for ACL apps); falls back to a DB
-   * get on a cache miss. Returns `null` when the object doesn't exist.
+   * Load the condition-key attributes of existing objects, keyed by id, so
+   * writes (`update`/`delete`) can be row-checked without a full read path. Each
+   * object is read from the Redis field cache (populated by the writer for ACL
+   * apps), all at once; the ones it misses are read from the database, one call
+   * per model. `null` for an object that doesn't exist.
    */
-  public static async loadObjectAttributes(
+  public static async loadObjectsAttributes(
     appId: string,
-    model: string,
-    id: string,
-  ): Promise<Record<string, unknown> | null> {
-    const cached = await NexxusModelFieldCache.get(id);
+    targets: Array<{ id: string; type: string }>,
+  ): Promise<Map<string, Record<string, unknown> | null>> {
+    const attributes = await NexxusModelFieldCache.getMany(targets.map(target => target.id));
+    const missedByModel = new Map<string, Array<string>>();
 
-    if (cached) {
-      return cached;
+    for (const { id, type } of targets) {
+      if (!attributes.get(id)) {
+        missedByModel.set(type, [ ...missedByModel.get(type) ?? [], id ]);
+      }
     }
 
-    const item = (await NexxusApi.database.getItems({ ids: [id], type: model, appId })).get(id);
+    const reads = await Promise.all([ ...missedByModel ].map(([ type, ids ]) =>
+      NexxusApi.database.getItems({ ids, type, appId })
+    ));
 
-    return item ? item.getData() as Record<string, unknown> : null;
+    for (const items of reads) {
+      for (const [ id, item ] of items) {
+        attributes.set(id, item ? item.getData() as Record<string, unknown> : null);
+      }
+    }
+
+    return attributes;
   }
 
   /**
