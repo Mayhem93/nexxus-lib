@@ -31,9 +31,10 @@ import * as Dot from 'dot-prop';
  *   - `subscribable` (default true): whether the subscribe route accepts
  *     this model. `false` = traditional-DB shape — search works, all
  *     fields are treated as filterable, subscribe/unsubscribe 400.
- *   - `transient` (default false): create-only. `true` = update/delete
- *     routes 400. Meant for notification-shaped models where records are
- *     produced once and consumed via subscribe/search.
+ *   - `transient` (default false): create-only and never stored. `true` =
+ *     the update, delete, get, search and count routes 400, and a
+ *     subscription gets no first page. Meant for notification-shaped models
+ *     where records are produced once and consumed via subscribe.
  *
  * The combination `subscribable: false && transient: true` is invalid —
  * a model that's create-only and can't be subscribed to has no useful
@@ -611,8 +612,8 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
   }
 
   /**
-   * Whether the given model type is create-only (update/delete routes
-   * reject it). Default: false.
+   * Whether the given model type is create-only and never stored (the
+   * update, delete, get, search and count routes reject it). Default: false.
    */
   public isTransient(modelType: string): boolean {
     const appModelDef = this.data.schema[modelType];

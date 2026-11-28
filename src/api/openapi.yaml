@@ -135,8 +135,8 @@ tags:
   - name: Subscriptions
     description: |
       Real-time channels. Each subscription belongs to one connection of a
-      device. Subscribing returns the first page of data plus a channel id;
-      updates then arrive over that connection.
+      device. Subscribing returns the channel and, for a stored model, the
+      first page of data; updates then arrive over that connection.
 
 paths:
   /:
@@ -906,7 +906,8 @@ paths:
       tags: [ Models ]
       summary: Count matching instances
       description: |
-        Returns how many instances of a model type match the filter.
+        Returns how many instances of a model type match the filter. A
+        `transient` model cannot be counted.
 
         Unlike `search`, the result is not narrowed by the caller's role: where
         a role can only read its own rows, `count` still counts the rest.
@@ -958,7 +959,8 @@ paths:
       tags: [ Models ]
       summary: Search instances of a model
       description: |
-        Returns instances of a model type matching the filter, paginated.
+        Returns instances of a model type matching the filter, paginated. A
+        `transient` model cannot be searched.
 
         Where ACLs are enabled, results are limited to the rows the caller's
         role permits.
@@ -1025,7 +1027,7 @@ paths:
       tags: [ Models ]
       summary: Read one instance
       description: |
-        Fetches a single object by id.
+        Fetches a single object by id. A `transient` model cannot be read.
 
         Use it to **re-hydrate** an object a subscription did not deliver. A
         filtered subscription only carries objects matching its filter, so an
@@ -1074,6 +1076,9 @@ paths:
         matching data, so the client starts in sync. Later changes arrive over
         that connection.
 
+        A `transient` model has no first page: the reply has no `items`, and
+        `id`, `limit` and `offset` are refused.
+
         The connection must be open: registered with a transport, and not
         closed since.
 
@@ -1097,6 +1102,7 @@ paths:
                     marked `subscribable: false`.
                 id:
                   type: string
+                  description: Not accepted for a `transient` model.
                 userId:
                   type: string
                 filter:
@@ -1104,12 +1110,17 @@ paths:
                 limit:
                   type: integer
                   minimum: 1
+                  description: |
+                    Defaults to the application's `defaultLimit`. Not accepted
+                    for a `transient` model.
                 offset:
                   type: integer
                   minimum: 0
+                  default: 0
+                  description: Not accepted for a `transient` model.
       responses:
         '200':
-          description: Subscribed, with the first page of data.
+          description: Subscribed. A stored model's reply has the first page of data.
           content:
             application/json:
               schema:
@@ -1118,7 +1129,7 @@ paths:
                   data:
                     type: object
                     properties:
-                      channelId:
+                      channel:
                         type: string
                         description: |
                           Identifies the channel updates will arrive on. Sending
@@ -1126,6 +1137,9 @@ paths:
                           subscription.
                       items:
                         type: array
+                        description: |
+                          The first page of matching data. Left out for a
+                          `transient` model.
                         items:
                           $ref: '#/components/schemas/AppModel'
         '400':
@@ -1199,6 +1213,7 @@ paths:
                     properties:
                       channel:
                         type: string
+                        description: The removed subscription's channel, as subscribing returned it.
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':

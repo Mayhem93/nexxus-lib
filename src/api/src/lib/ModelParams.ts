@@ -69,7 +69,7 @@ export class NexxusApiModelParams {
       throw new InvalidParametersException('Invalid model parameter');
     }
 
-    if (appSchema[model] === undefined) {
+    if (!Object.hasOwn(appSchema, model)) {
       throw new ModelNotFoundException(`Model "${model}" not found in application "${appId}"`);
     }
 

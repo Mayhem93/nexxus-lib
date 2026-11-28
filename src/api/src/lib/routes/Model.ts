@@ -142,6 +142,8 @@ export default class ModelRoute extends NexxusApiBaseRoute {
     const validated = NexxusApiModelParams.validate(req, req.body, req.params.type);
     const { appId, app, model } = validated;
 
+    ModelRoute.checkReadable(app, model);
+
     const aclConstraint = NexxusApiAcl.authorize(app, req, 'search', model);
 
     // Pagination — kept inline because only this route uses it.
@@ -187,6 +189,9 @@ export default class ModelRoute extends NexxusApiBaseRoute {
     }
 
     const type = ModelRoute.modelType(app, appId, req.query.type);
+
+    ModelRoute.checkReadable(app, type);
+
     const aclConstraint = NexxusApiAcl.authorize(app, req, 'get', type);
 
     const item = (await NexxusApi.database.getItems({
@@ -337,6 +342,8 @@ export default class ModelRoute extends NexxusApiBaseRoute {
     const validated = NexxusApiModelParams.validate(req, params, req.body.type);
     const { appId, app, model } = validated;
 
+    ModelRoute.checkReadable(app, model);
+
     // Gated at the action level only — the row constraint is deliberately NOT
     // folded into the filter, so a restricted role still gets a full count
     // (per the ACL design).
@@ -378,6 +385,18 @@ export default class ModelRoute extends NexxusApiBaseRoute {
     }
 
     return model;
+  }
+
+  /**
+   * Throws `InvalidParametersException` when `model` is transient: its records
+   * aren't stored, so there's nothing to read, search or count.
+   */
+  private static checkReadable(app: NexxusApplication, model: string): void {
+    if (app.isTransient(model)) {
+      throw new InvalidParametersException(
+        `Model "${model}" is transient and isn't stored — subscribe to it (POST /subscription) instead`
+      );
+    }
   }
 
   /** `id`, when it's a non-empty string. Throws `InvalidParametersException` otherwise. */

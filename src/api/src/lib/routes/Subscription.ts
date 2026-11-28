@@ -20,7 +20,7 @@ import { NexxusApiAcl } from '../Acl';
 import { NexxusApiRateLimit } from '../RateLimit';
 import { NexxusApiRequestOrigin } from '../RequestOrigin';
 
-import { NexxusFilterQueryType } from '@mayhem93/nexxus-core-lib';
+import { NexxusFilterQueryType, type NexxusApplication } from '@mayhem93/nexxus-core-lib';
 import {
   RedisKeyNotFoundException,
   NexxusRedisSubscription,
@@ -50,6 +50,9 @@ interface UnsubscribeRequest extends NexxusApiRequest {
 }
 
 export default class SubscriptionRoute extends NexxusApiBaseRoute {
+  /** What a subscription to a transient model can't send. */
+  private static readonly TRANSIENT_REFUSED_PARAMS = [ 'id', 'limit', 'offset' ] as const;
+
   constructor(appRouter: Router) {
     super('/subscription', appRouter);
   }
@@ -86,31 +89,20 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
       );
     }
 
+    // A transient model's records aren't stored, so there's no first page. Its
+    // records get their ids when they're created, and never change after.
+    const transient = app.isTransient(model);
+
+    if (transient) {
+      SubscriptionRoute.checkTransientParams(model, req.body);
+    }
+
     const aclConstraint = NexxusApiAcl.authorize(app, req, 'subscribe', model);
     // Fold the row constraint into the stored subscription so the transport
     // manager (ACL-agnostic) only ever matches rows this principal may read.
     const effectiveFilter = aclConstraint ? NexxusApiAcl.subscriptionFilter(app, model, req.body.filter, aclConstraint) : filter;
 
-    // Pagination — kept inline (only routes returning items use it).
-    let limit = req.body.limit;
-
-    if (limit !== undefined && (typeof limit !== 'number' || limit <= 0)) {
-      throw new InvalidParametersException('Invalid limit parameter');
-    }
-
-    limit = limit ?? app.getData().defaultLimit;
-
-    if (limit! > app.getData().maxLimit!) {
-      throw new InvalidParametersException(`Limit parameter exceeds maximum allowed value (${app.getData().maxLimit})`);
-    }
-
-    let offset = req.body.offset;
-
-    if (offset === undefined) {
-      offset = 0;
-    } else if (typeof offset !== 'number' || offset < 0) {
-      throw new InvalidParametersException('Invalid offset parameter');
-    }
+    const page = transient ? null : SubscriptionRoute.firstPage(app, req.body);
 
     const sub = new NexxusRedisSubscription({
       appId,
@@ -132,6 +124,12 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
       throw e;
     }
 
+    if (page === null) {
+      res.status(200).send({ data: { channel: sub.getKey() } });
+
+      return;
+    }
+
     // Atomic subscribe + return initial data. `forceRefresh` matches the
     // previous getOnly=false behavior — we've just recorded a subscription
     // and want the initial page to be consistent with any in-flight writes.
@@ -141,14 +139,14 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
       appId,
       type: model,
       filter: databaseFilter,
-      limit,
-      offset,
+      limit: page.limit,
+      offset: page.offset,
       databaseSpecific: {
         forceRefresh: true,
       },
     })).map(item => item.getData());
 
-    res.status(200).send({ data: { channelId: sub.getKey(), items: results } });
+    res.status(200).send({ data: { channel: sub.getKey(), items: results } });
   }
 
   private async unsubscribe(req: UnsubscribeRequest, res: NexxusApiResponse): Promise<void> {
@@ -203,5 +201,47 @@ export default class SubscriptionRoute extends NexxusApiBaseRoute {
     }
 
     res.status(200).json({ data: { channel: sub.getKey() } });
+  }
+
+  /**
+   * Throws `InvalidParametersException` when a subscription to a transient
+   * model sends `id`, `limit` or `offset`, naming each one it sent.
+   */
+  private static checkTransientParams(model: string, body: SubscribeRequestBody): void {
+    const sent = SubscriptionRoute.TRANSIENT_REFUSED_PARAMS.filter(param => body[param] !== undefined);
+
+    if (sent.length > 0) {
+      throw new InvalidParametersException(`Parameter(s) "${sent.join('", "')}" can't be used on transient model "${model}"`);
+    }
+  }
+
+  /**
+   * Where a stored model's first page starts, and how many records it holds:
+   * `offset`, `0` by default, and `limit`, the application's `defaultLimit` by
+   * default and at most its `maxLimit`. Throws `InvalidParametersException` for
+   * one out of range.
+   */
+  private static firstPage(app: NexxusApplication, body: SubscribeRequestBody): { limit: number; offset: number } {
+    let limit = body.limit;
+
+    if (limit !== undefined && (typeof limit !== 'number' || limit <= 0)) {
+      throw new InvalidParametersException('Invalid limit parameter');
+    }
+
+    limit = limit ?? app.getData().defaultLimit;
+
+    if (limit! > app.getData().maxLimit!) {
+      throw new InvalidParametersException(`Limit parameter exceeds maximum allowed value (${app.getData().maxLimit})`);
+    }
+
+    let offset = body.offset;
+
+    if (offset === undefined) {
+      offset = 0;
+    } else if (typeof offset !== 'number' || offset < 0) {
+      throw new InvalidParametersException('Invalid offset parameter');
+    }
+
+    return { limit: limit!, offset };
   }
 }

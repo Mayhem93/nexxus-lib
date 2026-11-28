@@ -15,7 +15,7 @@ An application either **has authentication** — users sign in, and every token 
 Where a request goes:
 
 - **Model writes** — create, patch, delete — take a list of records. They are validated against the models' schemas and, on applications with access control, the caller's roles. Each request is queued for the Writer worker as one message and answered with `202 Accepted` and a `requestId`; the changes are applied shortly after.
-- **Transient models** are never stored. Creating one goes straight to the Transport Manager, which notifies subscribers.
+- **Transient models** are never stored. Creating one goes straight to the Transport Manager, which notifies subscribers. They can't be read, searched or counted, and subscribing to one returns no first page.
 - **Model reads** — get, search, count — query the database.
 - **User accounts** are written to the database directly.
 - **Devices, sessions and subscriptions** are stored in Redis.
@@ -177,7 +177,7 @@ These live on each application's document (see [`nexxus-core-lib`](../core/READM
 | `POST` | `/model/count` | Counts matching instances. |
 | `POST` | `/model/{type}/search` | Searches instances of a model. |
 | `GET` | `/model/{id}` | Reads one instance. |
-| `POST` | `/subscription` | Subscribes one connection of the calling device, named in `nxx-connection-id`, to a channel. Returns the first page of data and the channel id. |
+| `POST` | `/subscription` | Subscribes one connection of the calling device, named in `nxx-connection-id`, to a channel. Returns the `channel`, and for a stored model the first page of data in `items`. |
 | `DELETE` | `/subscription` | Unsubscribes one connection of the calling device, named in `nxx-connection-id`, from a channel. |
 
 `POST /auth/{strategy}` exists for every strategy in `app.auth.availableStrategies`, and the callback for those that use one (`google`). An application that doesn't enable the strategy gets `404`.

@@ -44,13 +44,14 @@ export const dbState: {
   createImpl: ((collection: any[]) => void | Promise<void>) | null;
   getItemsCalls: any[];
   searchCalls: any[];
+  countCalls: any[];
   created: any[][];
   deleted: any[][];
   updateCalls: Array<{ patches: any[]; options: any }>;
 } = {
   getItemsResult: [], searchResult: [], countResult: 0, missingIds: [],
   getItemsImpl: null, searchImpl: null, createImpl: null,
-  getItemsCalls: [], searchCalls: [], created: [], deleted: [], updateCalls: [],
+  getItemsCalls: [], searchCalls: [], countCalls: [], created: [], deleted: [], updateCalls: [],
 };
 
 /**
@@ -102,7 +103,11 @@ export class FakeDb extends NexxusDatabaseAdapter<any, NexxusDatabaseAdapterEven
     }));
   }
 
-  public async countItems(): Promise<number> { return dbState.countResult; }
+  public async countItems(options: any): Promise<number> {
+    dbState.countCalls.push(options);
+
+    return dbState.countResult;
+  }
   protected buildQuery(): object { return {}; }
   public async getStats(): Promise<any> { return {}; }
 }
@@ -194,7 +199,7 @@ export function installApiStatics(): ApiHarness {
   Object.assign(dbState, {
     getItemsResult: [], searchResult: [], countResult: 0, missingIds: [],
     getItemsImpl: null, searchImpl: null, createImpl: null,
-    getItemsCalls: [], searchCalls: [], created: [], deleted: [], updateCalls: [],
+    getItemsCalls: [], searchCalls: [], countCalls: [], created: [], deleted: [], updateCalls: [],
   });
   Object.assign(mqState, { published: [], publishImpl: null });
 

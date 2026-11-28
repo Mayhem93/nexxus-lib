@@ -141,7 +141,7 @@ Anything an app declares under `Application.schema`. Each entry has the shape:
 **Per-model flags:**
 
 - **`subscribable`** (default `true`) — whether the subscribe route accepts this model. `false` gives a "traditional database" shape: search works, subscribe/unsubscribe are rejected, and *every* primitive field is treated as filterable automatically.
-- **`transient`** (default `false`) — create-only and never stored. `true` makes update/delete routes reject the model, and a created record goes straight to subscribers without being written to the database, so search and get never return it. Meant for notification-shaped records.
+- **`transient`** (default `false`) — create-only and never stored. A created record goes straight to subscribers without being written to the database. `true` makes the update, delete, get, search and count routes reject the model, and a subscription to it returns no first page. Meant for notification-shaped records.
 - The combination `subscribable: false && transient: true` is **invalid** (a create-only model that also can't be subscribed to has no observable shape) and is rejected at construction.
 
 ### Reserved field names

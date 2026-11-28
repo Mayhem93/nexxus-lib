@@ -26,6 +26,7 @@ const SCHEMA = {
     },
   },
   reports: { subscribable: false, fields: { note: { type: 'string', required: false } } },
+  pings:   { transient: true, fields: { note: { type: 'string', required: false, filterable: true } } },
 };
 
 let server: TestServer;
@@ -104,9 +105,9 @@ describe('POST /subscription', () => {
     const res = await subscribe({ model: 'runs' });
 
     expect(res.status).toBe(200);
-    expect(res.body.data.channelId).toEqual(expect.any(String));
+    expect(res.body.data.channel).toEqual(expect.any(String));
     expect(res.body.data.items).toHaveLength(1);
-    expect(await subscriptionsOf('d1', 'c1')).toEqual([ res.body.data.channelId ]);
+    expect(await subscriptionsOf('d1', 'c1')).toEqual([ res.body.data.channel ]);
   });
 
   /** Two tabs: each subscribes on its own, and only its own connection gets the events. */
@@ -117,7 +118,7 @@ describe('POST /subscription', () => {
     const res = await subscribe({ model: 'runs' }, as(undefined, 'd1', 'c2'));
 
     expect(res.status).toBe(200);
-    expect(await subscriptionsOf('d1', 'c2')).toEqual([ res.body.data.channelId ]);
+    expect(await subscriptionsOf('d1', 'c2')).toEqual([ res.body.data.channel ]);
     expect(await subscriptionsOf('d1', 'c1')).toEqual([]);
   });
 
@@ -215,11 +216,53 @@ describe('POST /subscription', () => {
     expect((await subscribe({ model: 'runs', offset: -1 })).status).toBe(400);
   });
 
-  it('404s an unknown model', async () => {
+  it.each([ 'ghost', 'constructor' ])('404s the model "%s", which the application does not have', async model => {
     await serve(makeApp({ schema: SCHEMA }));
     await connectedDevice();
 
-    expect((await subscribe({ model: 'ghost' })).status).toBe(404);
+    const res = await subscribe({ model });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('ModelNotFoundException');
+    expect(await subscriptionsOf('d1', 'c1')).toEqual([]);
+  });
+
+  it('subscribes to a transient model with no first page', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+    await connectedDevice();
+
+    const res = await subscribe({ model: 'pings', filter: { note: 'hi' } });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ channel: expect.any(String) });
+    expect(dbState.searchCalls).toHaveLength(0);
+    expect(await subscriptionsOf('d1', 'c1')).toEqual([ res.body.data.channel ]);
+  });
+
+  it('subscribes to a user\'s records of a transient model', async () => {
+    await serve(makeAuthApp({ schema: SCHEMA }));
+    await connectedDevice('d1', 'u1');
+
+    const res = await subscribe({ model: 'pings', userId: 'u1' }, as(USER));
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ channel: 'nxx:subscription:app1:pings:user:u1' });
+  });
+
+  it.each([
+    [ { id: 'm1' }, '"id"' ],
+    [ { limit: 5 }, '"limit"' ],
+    [ { offset: 0 }, '"offset"' ],
+    [ { id: 'm1', limit: 5, offset: 0 }, '"id", "limit", "offset"' ],
+  ])('400s a subscription to a transient model sending %j, and records nothing', async (params, named) => {
+    await serve(makeApp({ schema: SCHEMA }));
+    await connectedDevice();
+
+    const res = await subscribe({ model: 'pings', ...params });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(`Parameter(s) ${named} can't be used on transient model "pings"`);
+    expect(await subscriptionsOf('d1', 'c1')).toEqual([]);
   });
 
   it('403s when no role allows subscribing', async () => {
@@ -252,7 +295,7 @@ describe('POST /subscription', () => {
 
     // A constrained subscription is a DIFFERENT channel from an unconstrained
     // one, because the key is derived from the effective filter.
-    expect(unrestricted.body.data.channelId).not.toBe(plain.body.data.channelId);
+    expect(unrestricted.body.data.channel).not.toBe(plain.body.data.channel);
   });
 
   it('narrows the first page by the row constraint too', async () => {
@@ -286,7 +329,7 @@ describe('DELETE /subscription', () => {
     expect(removed.status).toBe(200);
     // Same inputs must derive the same key, or a subscription could never be
     // removed by the client that made it.
-    expect(removed.body.data.channel).toBe(created.body.data.channelId);
+    expect(removed.body.data.channel).toBe(created.body.data.channel);
     expect(await subscriptionsOf('d1', 'c1')).toEqual([]);
   });
 
@@ -319,7 +362,29 @@ describe('DELETE /subscription', () => {
     // Unsubscribe must fold the constraint in exactly as subscribe did —
     // otherwise an ACL-scoped subscription is permanent.
     expect(removed.status).toBe(200);
-    expect(removed.body.data.channel).toBe(created.body.data.channelId);
+    expect(removed.body.data.channel).toBe(created.body.data.channel);
+  });
+
+  it('removes a subscription to a transient model', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+    await connectedDevice();
+
+    const created = await subscribe({ model: 'pings' });
+    const removed = await unsubscribe({ model: 'pings' });
+
+    expect(removed.status).toBe(200);
+    expect(removed.body.data.channel).toBe(created.body.data.channel);
+    expect(await subscriptionsOf('d1', 'c1')).toEqual([]);
+  });
+
+  it.each([ 'ghost', 'constructor' ])('404s the model "%s", which the application does not have', async model => {
+    await serve(makeApp({ schema: SCHEMA }));
+    await connectedDevice();
+
+    const res = await unsubscribe({ model });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('ModelNotFoundException');
   });
 
   it('refuses a model the application declares non-subscribable', async () => {

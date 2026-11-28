@@ -84,6 +84,9 @@ const remove = (items: unknown, headers: Record<string, string> = APP_ONLY) => s
 /** An update patch replacing `note`. */
 const noteTo = (value: string) => ({ op: 'replace', path: [ 'note' ], value: [ value ] });
 
+/** What a read of the transient model `pings` is refused with. */
+const PINGS_NOT_STORED = 'Model "pings" is transient and isn\'t stored — subscribe to it (POST /subscription) instead';
+
 describe('POST /model — create', () => {
   beforeEach(() => {
     installApiStatics();
@@ -280,9 +283,20 @@ describe('GET /model/:id', () => {
     await serve(makeApp({ schema: SCHEMA }));
 
     expect((await server.request('/model/m1?type=ghost', { headers: APP_ONLY })).status).toBe(404);
+    expect((await server.request('/model/m1?type=constructor', { headers: APP_ONLY })).status).toBe(404);
 
     dbState.getItemsResult = [];
     expect((await server.request('/model/m1?type=runs', { headers: APP_ONLY })).status).toBe(404);
+  });
+
+  it('400s a transient model, without reading the database', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await server.request('/model/m1?type=pings', { headers: APP_ONLY });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'InvalidParametersException', message: PINGS_NOT_STORED });
+    expect(dbState.getItemsCalls).toHaveLength(0);
   });
 
   it('403s an object that fails the row condition', async () => {
@@ -757,10 +771,20 @@ describe('POST /model/:type/search', () => {
     expect(filter.test({ note: 'hi', userId: 'u2' })).toBe(false);
   });
 
-  it('404s an unknown model', async () => {
+  it.each([ 'ghost', 'constructor' ])('404s the model "%s", which the application does not have', async type => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    expect((await send('POST', '/model/ghost/search', {})).status).toBe(404);
+    expect((await send('POST', `/model/${type}/search`, {})).status).toBe(404);
+  });
+
+  it('400s a transient model, without searching the database', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send('POST', '/model/pings/search', {});
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'InvalidParametersException', message: PINGS_NOT_STORED });
+    expect(dbState.searchCalls).toHaveLength(0);
   });
 });
 
@@ -787,13 +811,24 @@ describe('POST /model/count', () => {
 
     await send('POST', '/model/count', { type: 'runs' });
 
-    expect(dbState.searchCalls).toHaveLength(0);
+    expect(dbState.countCalls).toHaveLength(1);
+    expect(dbState.countCalls[0].filter).toBeUndefined();
   });
 
-  it('404s an unknown model', async () => {
+  it.each([ 'ghost', 'constructor' ])('404s the model "%s", which the application does not have', async type => {
     await serve(makeApp({ schema: SCHEMA }));
 
-    expect((await send('POST', '/model/count', { type: 'ghost' })).status).toBe(404);
+    expect((await send('POST', '/model/count', { type })).status).toBe(404);
+  });
+
+  it('400s a transient model, without counting in the database', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await send('POST', '/model/count', { type: 'pings' });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'InvalidParametersException', message: PINGS_NOT_STORED });
+    expect(dbState.countCalls).toHaveLength(0);
   });
 
   it('403s when no role allows counting', async () => {
@@ -874,7 +909,7 @@ describe('POST /model/count', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.data.count).toBe(9);
-    expect(dbState.countResult).toBe(9);
+    expect(dbState.countCalls[0].filter).toBeUndefined();
   });
 
   it('does not reject id together with userId, since id is not a count parameter', async () => {
