@@ -13,7 +13,7 @@ import type { FakeRedis } from '../redis/fakeRedis';
 
 const USER = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
+  authProviders: [ 'local' ], appId: 'app1',
 } as never;
 
 let server: TestServer;
@@ -78,6 +78,19 @@ describe('POST /user/register', () => {
     expect(res.body.device.id).toEqual(expect.any(String));
     expect(res.body.refreshToken).toMatch(new RegExp(`^${res.body.device.id}\\.`));
     expect(res.body.accountCreated).toBe(true);
+  });
+
+  it('answers the new account, and keeps its details out of the token', async () => {
+    await serve(makeAuthApp({
+      auth: { strategies: { local: {} }, userDetailSchema: { default: { age: { type: 'int', required: false } } } },
+    }));
+
+    const res = await send('POST', '/user/register', { username: 'ann', password: 'hunter2', age: 30 }, APP_ONLY);
+
+    expect(res.body.user).toEqual({
+      id: expect.any(String), username: 'ann', userType: 'default', authProviders: [ 'local' ], details: { age: 30 }, appId: 'app1',
+    });
+    expect(NexxusToken.verify(app, res.body.token).user).not.toHaveProperty('details');
   });
 
   it('stores the password hashed', async () => {
@@ -316,30 +329,36 @@ describe('GET /user/me', () => {
 
   afterEach(async () => { await server.close(); });
 
-  it('returns the principal the token carries', async () => {
+  it('returns the account as stored, read from the database', async () => {
     await serve(makeAuthApp());
+    dbState.getItemsResult = [ storedUser({ details: { age: 30 } }) ];
 
     const res = await server.request('/user/me', { headers: as() });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual(USER);
+    expect(res.body).toEqual({
+      id: 'u1', username: 'ann', userType: 'default', authProviders: [ 'local' ], details: { age: 30 }, appId: 'app1',
+    });
+    expect(dbState.getItemsCalls).toEqual([ { ids: [ 'u1' ], type: 'user', appId: 'app1' } ]);
   });
 
-  it('answers from the token without reading the database', async () => {
+  it('never exposes a password, or the reserved $ details', async () => {
     await serve(makeAuthApp());
-
-    await server.request('/user/me', { headers: as() });
-
-    expect(dbState.getItemsCalls).toHaveLength(0);
-    expect(dbState.searchCalls).toHaveLength(0);
-  });
-
-  it('never exposes a password', async () => {
-    await serve(makeAuthApp());
+    dbState.getItemsResult = [ storedUser({ password: 'hash', details: { age: 30, $auth_google: { id: 'g1' } } }) ];
 
     const res = await server.request('/user/me', { headers: as() });
 
     expect(res.body).not.toHaveProperty('password');
+    expect(res.body.details).toEqual({ age: 30 });
+  });
+
+  it('404s when the account behind the token no longer exists', async () => {
+    await serve(makeAuthApp());
+
+    const res = await server.request('/user/me', { headers: as() });
+
+    expect(res.status).toBe(404);
+    expect(res.body).toMatchObject({ error: 'NotFoundException', message: 'User "u1" no longer exists' });
   });
 
   it('401s without a token', async () => {
@@ -352,6 +371,91 @@ describe('GET /user/me', () => {
     await serve(makeApp(), false);
 
     const res = await server.request('/user/me', { headers: APP_ONLY });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('InvalidAuthMethodException');
+  });
+});
+
+describe('GET /user/profile/:userId', () => {
+  /** Users have three details, and their user type makes two of them public. */
+  const PROFILE_APP = {
+    auth: {
+      strategies: { local: {} },
+      userTypes: { default: { public: [ 'displayName', 'city' ] } },
+      userDetailSchema: {
+        default: {
+          displayName: { type: 'string', required: false },
+          city: { type: 'string', required: false },
+          phone: { type: 'string', required: false },
+        },
+      },
+    },
+  };
+
+  const profileOf = (userId: string, headers = as()) => server.request(`/user/profile/${userId}`, { headers });
+
+  beforeEach(() => {
+    installApiStatics();
+    installFakeRedis();
+  });
+
+  afterEach(async () => { await server.close(); });
+
+  it('shows a user\'s id and public details, and nothing else', async () => {
+    await serve(makeAuthApp(PROFILE_APP));
+    dbState.getItemsResult = [ storedUser({
+      id: 'u2', username: 'bob', password: 'hash',
+      details: { displayName: 'Bob', city: 'Oslo', phone: '555', $auth_google: { id: 'g1' } },
+    }) ];
+
+    const res = await profileOf('u2');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ id: 'u2', details: { displayName: 'Bob', city: 'Oslo' } });
+    expect(dbState.getItemsCalls).toEqual([ { ids: [ 'u2' ], type: 'user', appId: 'app1' } ]);
+  });
+
+  it('leaves out the public details the user has not set', async () => {
+    await serve(makeAuthApp(PROFILE_APP));
+    dbState.getItemsResult = [ storedUser({ id: 'u2', details: { displayName: 'Bob', phone: '555' } }) ];
+
+    expect((await profileOf('u2')).body).toEqual({ id: 'u2', details: { displayName: 'Bob' } });
+  });
+
+  it('shows no details for a user type with no public list', async () => {
+    await serve(makeAuthApp({ auth: { ...PROFILE_APP.auth, userTypes: {} } }));
+    dbState.getItemsResult = [ storedUser({ id: 'u2', details: { displayName: 'Bob' } }) ];
+
+    expect((await profileOf('u2')).body).toEqual({ id: 'u2', details: {} });
+  });
+
+  it('shows the caller\'s own profile the same way', async () => {
+    await serve(makeAuthApp(PROFILE_APP));
+    dbState.getItemsResult = [ storedUser({ details: { displayName: 'Ann', phone: '555' } }) ];
+
+    expect((await profileOf('u1')).body).toEqual({ id: 'u1', details: { displayName: 'Ann' } });
+  });
+
+  it('404s a user the application does not have', async () => {
+    await serve(makeAuthApp(PROFILE_APP));
+
+    const res = await profileOf('ghost');
+
+    expect(res.status).toBe(404);
+    expect(res.body).toMatchObject({ error: 'NotFoundException', message: 'User "ghost" not found' });
+  });
+
+  it('401s without a token', async () => {
+    await serve(makeAuthApp(PROFILE_APP));
+
+    expect((await profileOf('u2', APP_ONLY)).status).toBe(401);
+  });
+
+  it('400s on an application without authentication', async () => {
+    await serve(makeApp(), false);
+
+    const res = await profileOf('u2', APP_ONLY);
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('InvalidAuthMethodException');
@@ -392,6 +496,21 @@ describe('PUT /user', () => {
     expect(patches[1]).toMatchObject({ op: 'incr', path: [ 'details.age' ], value: [ 1 ] });
     // Always stamped, so a client can't update without moving updatedAt.
     expect(patches[2].path).toEqual([ 'updatedAt' ]);
+  });
+
+  it('answers with the account as the write left it', async () => {
+    await serve(makeAuthApp(DETAILS_APP));
+    // What the database returns for the fields asked for; the fake doesn't apply the patches.
+    dbState.getItemsResult = [ storedUser({ password: 'hash', details: { age: 31, $auth_google: { id: 'g1' } } }) ];
+
+    const res = await patch([ ageTo(31) ]);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      id: 'u1', username: 'ann', userType: 'default', authProviders: [ 'local' ], details: { age: 31 }, appId: 'app1',
+    });
+    expect([ ...dbState.updateCalls[0]!.options.returnFields ].sort())
+      .toEqual([ 'appId', 'authProviders', 'details', 'userType', 'username' ]);
   });
 
   it('404s when the account behind the token no longer exists', async () => {

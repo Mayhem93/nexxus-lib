@@ -11,7 +11,7 @@ import type { FakeRedis } from '../redis/fakeRedis';
 
 const USER = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
+  authProviders: [ 'local' ], appId: 'app1',
 } as never;
 
 const DAY = 24 * 60 * 60;
@@ -152,25 +152,25 @@ describe('NexxusApiSession.refresh', () => {
     await expect(NexxusApiSession.refresh(app, next.refreshToken)).resolves.toBeDefined();
   });
 
-  it('re-reads the user, so the new access token carries the account as stored now', async () => {
+  it('re-reads the user, so the new access token carries the user as stored now', async () => {
     const refreshToken = await signIn();
 
-    dbState.getItemsResult = [ storedUser({ username: 'ann.renamed', details: { nickname: 'annie' } }) ];
+    dbState.getItemsResult = [ storedUser({ username: 'ann.renamed', authProviders: [ 'local', 'google' ] }) ];
 
     const { token } = await NexxusApiSession.refresh(app, refreshToken);
 
-    expect(NexxusToken.verify(app, token).user).toMatchObject({ username: 'ann.renamed', details: { nickname: 'annie' } });
+    expect(NexxusToken.verify(app, token).user).toMatchObject({ username: 'ann.renamed', authProviders: [ 'local', 'google' ] });
     expect(dbState.getItemsCalls.at(-1)).toMatchObject({ ids: [ 'u1' ], type: 'user', appId: 'app1' });
   });
 
-  it('keeps provider-owned $auth details out of the refreshed token', async () => {
+  it('keeps the user\'s details out of the refreshed token', async () => {
     const refreshToken = await signIn();
 
     dbState.getItemsResult = [ storedUser({ details: { nickname: 'annie', $auth_google: { id: 'g-123' } } }) ];
 
     const { token } = await NexxusApiSession.refresh(app, refreshToken);
 
-    expect(NexxusToken.verify(app, token).user!.details).toEqual({ nickname: 'annie' });
+    expect(NexxusToken.verify(app, token).user).not.toHaveProperty('details');
   });
 
   it('refuses, and ends the session, when the user no longer exists', async () => {

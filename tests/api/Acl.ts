@@ -29,7 +29,7 @@ const schema = {
 
 const USER = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
+  authProviders: [ 'local' ], appId: 'app1',
 } as NexxusApiUser;
 
 const reqFor = (user?: NexxusApiUser): NexxusApiRequest =>
@@ -43,9 +43,13 @@ function aclApp(statements: NexxusAclStatement[], extraRoles: Record<string, Nex
       strategies: { local: {} },
       userDetailSchema: { default: {} },
       acl: true,
-      // `default` is force-injected by the Application constructor to point at
-      // DEFAULT_ACL_ROLE_ID, so that's the role name the default user type reads.
-      userTypes: Object.fromEntries(Object.keys(extraRoles).map(name => [ name, { roles: [ name ] } ])),
+      // Declared alongside the others: an application that declares user types
+      // gets no `default` from the constructor. It reads DEFAULT_ACL_ROLE_ID,
+      // the role `statements` are loaded under.
+      userTypes: {
+        default: { roles: [ DEFAULT_ACL_ROLE_ID ] },
+        ...Object.fromEntries(Object.keys(extraRoles).map(name => [ name, { roles: [ name ] } ])),
+      },
     },
   });
 

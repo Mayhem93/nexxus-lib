@@ -144,13 +144,20 @@ export interface NexxusApiRequest extends Express.Request {
 }
 
 /**
- * The principal on a request, as carried by its token.
+ * The principal on a request, as carried by its token: no `details`.
  *
  * Defined in core (`NexxusTokenUser`) because the token shape is a contract
  * between packages — the API mints, the transport workers verify — and aliased
  * here so API code reads in API terms.
  */
 export type NexxusApiUser = NexxusTokenUser;
+
+/**
+ * A user's account as clients get it: the token's user plus the `details` it
+ * keeps, without the reserved `$` ones. What `/user/me`, `PUT /user` and the
+ * sign-in replies answer.
+ */
+export type NexxusApiAccount = NexxusApiUser & { details: Record<string, unknown> };
 
 export interface NexxusApiResponse extends Express.Response {}
 

@@ -150,6 +150,7 @@ These live on each application's document (see [`nexxus-core-lib`](../core/READM
 | `rateLimit.factor` | Multiplies every route's base limit for this application, 1–100. Unset, the deployment's value applies. |
 | `auth.strategies.<name>` | Enables a strategy for this application, with its config — see [Authentication](#authentication). |
 | `auth.userTypes.<type>.roles` | ACL roles granted to a user type — see [Access control](#access-control). |
+| `auth.userTypes.<type>.public` | The `details` fields a user of that type shows on their public profile (`GET /user/profile/{userId}`): top-level fields of `auth.userDetailSchema.<type>`. None by default. |
 | `auth.userDetailSchema.<type>` | Fields a user of that type keeps in `details`. Registration and `PUT /user` are validated against it. |
 | `auth.acl` | `true` turns on access control. |
 
@@ -165,8 +166,9 @@ These live on each application's document (see [`nexxus-core-lib`](../core/READM
 | `POST` | `/auth/refresh` | Exchanges a refresh token for a new token pair. |
 | `POST` | `/auth/logout` | Ends the session a refresh token belongs to. |
 | `POST` | `/user/register` | Creates an account with a username and password, and signs it in. With a username that exists and its password, signs in to that account. |
-| `GET` | `/user/me` | The signed-in user. |
-| `PUT` | `/user` | Updates the signed-in user. The username can't be changed, and a password can only be replaced. |
+| `GET` | `/user/me` | The signed-in user's account. |
+| `GET` | `/user/profile/{userId}` | A user's public profile: their `id`, and the public `details` they have set. Any signed-in user can read it. |
+| `PUT` | `/user` | Updates the signed-in user, and returns the account. The username can't be changed, and a password can only be replaced. |
 | `POST` | `/device/register` | Creates a device and returns a session for it. |
 | `GET` | `/device/list` | The signed-in user's devices. |
 | `GET` | `/device` | The calling device. |
@@ -244,7 +246,7 @@ Off unless `app.rateLimit.enabled` or the application's own `rateLimit.enabled` 
 | `GET /user/me`, `PUT /user`, `POST /model`, `DELETE /model`, `POST /subscription`, `DELETE /subscription` | 60 |
 | `POST /model/{type}/search`, `PUT /model` | 90 |
 | `POST /model/count` | 120 |
-| `GET /model/{id}` | 240 |
+| `GET /model/{id}`, `GET /user/profile/{userId}` | 240 |
 
 - A request counts against its user; on an application without authentication, against its device; with no token, against its IP address. `POST /device/register` counts against the user, or the IP address without one.
 - The IP address is the connection's, or the one a load balancer passes on — see [Behind a load balancer](#behind-a-load-balancer).
@@ -344,9 +346,10 @@ A web page served from another origin than the API's — another scheme, host or
 
 ## Sessions and devices
 
-`/user/register`, `/auth/{strategy}` and `/device/register` return a session: a `token`, a `refreshToken`, and the `device` both are bound to.
+`/user/register`, `/auth/{strategy}` and `/device/register` return a session: a `token`, a `refreshToken`, and the `device` both are bound to. `/user/register` and `/auth/{strategy}` also return the account, in `user`.
 
-- **`token`** is the access token, sent as `Authorization: Bearer <token>`. It names the device, and also the user on an application with authentication. It lasts the application's `session.jwtExpiresIn` (default 1 hour); after that, requests get `401 UserTokenExpiredException`.
+- **`token`** is the access token, sent as `Authorization: Bearer <token>`. It names the device, and also the user on an application with authentication: the user's `id`, `username`, `userType`, `authProviders` and `appId`, without `details`. It lasts the application's `session.jwtExpiresIn` (default 1 hour); after that, requests get `401 UserTokenExpiredException`.
+- **`user`** is the account: the same fields as the token's user, plus `details` without the reserved `$` ones. `GET /user/me` and `PUT /user` return it too.
 - **`refreshToken`** goes to `POST /auth/refresh`, which returns a new `token` and `refreshToken`. The session ends `session.refreshTokenExpiresIn` after it started (default 30 days), however often it is refreshed. After that, `/auth/refresh` answers `401 InvalidRefreshTokenException`, and the user signs in again.
 - **`accountCreated`** is `true` when the request created the account — a new registration, or a first sign-in through an OAuth provider — and `false` for any other sign-in. `/device/register` doesn't send it.
 - A refresh token works once. The one it replaced is still accepted for 10 seconds, so a retried refresh succeeds; presented any later, it ends the session.
@@ -402,7 +405,7 @@ export default class GithubAuthStrategy extends Auth.NexxusAuthStrategy<GithubCo
 - At startup, one instance is created per application that enables the strategy, with that application's config.
 - `name` must be exactly the string listed in `availableStrategies`.
 - `userDetailSchema` fields are stored on the user under `details.$auth_<name>`, and are never sent to clients.
-- To finish a sign-in, call `sendSessionForNewUser(res, user)` when it created the account, and `sendSessionForExistingUser(res, user, deviceHint)` otherwise; the response's `accountCreated` is `true` or `false` to match. `findOrCreateUser()` returns the user, and whether it was just created.
+- To finish a sign-in, call `sendSessionForNewUser(res, account)` when it created the account, and `sendSessionForExistingUser(res, account, deviceHint)` otherwise; the response's `accountCreated` is `true` or `false` to match. `findOrCreateUser()` returns the user, and whether it was just created; `NexxusAuthStrategy.convertToApiAccount(user.getData())` returns its account.
 - Pass failures to `next()` as this package's exceptions: `UserAuthenticationFailedException` is answered `401`, `InvalidParametersException` `400`. Any other error is answered `500`.
 - A redirect flow can carry data through the provider with `signState()` and `verifyState()`. `NexxusAuthNonce` from `@mayhem93/nexxus-redis` makes it single-use.
 
@@ -435,7 +438,7 @@ Roles are `acl` records of the application, loaded at startup. A role's `stateme
 How roles apply:
 
 - `auth.userTypes.<type>.roles` lists a user type's roles. A user type without roles is denied everything.
-- The `default` user type always has the built-in `DefaultFullAccess` role, which allows everything. An application's own `default` entry is replaced.
+- An application that declares no user types has one, `default`, with the built-in `DefaultFullAccess` role, which allows everything. One that declares user types has only those.
 - `search` and `subscribe` return only the rows a role's conditions allow. `create`, `get`, `update` and `delete` on any other row get `403`. `count` checks the action only, and counts every matching row.
 
 ---

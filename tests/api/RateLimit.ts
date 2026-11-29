@@ -30,7 +30,7 @@ function headersFor(app: NexxusApplication, caller: Caller = {}): Record<string,
 
   if (caller.deviceId) {
     const user = caller.userId
-      ? { id: caller.userId, username: caller.userId, userType: 'default', authProviders: [ 'local' ], details: {}, appId }
+      ? { id: caller.userId, username: caller.userId, userType: 'default', authProviders: [ 'local' ], appId }
       : undefined;
 
     headers.authorization = `Bearer ${NexxusToken.issue(app, { appId, deviceId: caller.deviceId, user: user as never })}`;
@@ -328,6 +328,7 @@ describe('Rate-limited routes', () => {
     { route: 'POST /auth/logout',         method: 'POST',   path: '/auth/logout',       base: 5,   signedIn: false },
     { route: 'POST /user/register',       method: 'POST',   path: '/user/register',     base: 5,   signedIn: false },
     { route: 'GET /user/me',              method: 'GET',    path: '/user/me',           base: 60,  signedIn: true },
+    { route: 'GET /user/profile/{userId}', method: 'GET',   path: '/user/profile/u2',   base: 240, signedIn: true },
     { route: 'PUT /user',                 method: 'PUT',    path: '/user',              base: 60,  signedIn: true },
     { route: 'POST /device/register',     method: 'POST',   path: '/device/register',   base: 5,   signedIn: true },
     { route: 'GET /device/list',          method: 'GET',    path: '/device/list',       base: 10,  signedIn: true },

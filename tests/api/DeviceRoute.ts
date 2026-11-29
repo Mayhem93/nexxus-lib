@@ -12,7 +12,7 @@ import { installFakeRedis } from '../redis/helpers';
 
 const USER = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
+  authProviders: [ 'local' ], appId: 'app1',
 } as never;
 
 let server: TestServer;

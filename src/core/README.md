@@ -73,7 +73,8 @@ The multi-tenant app definition. Its `schema` field is where an app declares its
     "strategies": {                   // must be a subset of api.auth.availableStrategies
       "local": { /* strategy-specific config, validated by the strategy itself */ }
     },
-    "userTypes": {                    // optional; a "default" type is always force-injected
+    "userTypes": {                    // optional; when missing or empty, a "default" type with the default role is added
+      "default": { "public": ["displayName"] }, // details shown on a user's public profile
       "admin": { "private": true }    // private types can only be created via the Hub API
     },
     "userDetailSchema": {             // per-userType schema for User.details (see User)
@@ -114,6 +115,10 @@ Users only exist for apps whose `Application` has a **configured `auth` block** 
 ```
 
 The `details` field is the extension point: the app decides its shape per `userType` via `Application.auth.userDetailSchema`, and Nexxus validates writes against it.
+
+`Application.auth.userTypes[userType].public` lists the `details` fields a user of that type shows on their public profile. Each must be a top-level field that type's `userDetailSchema` entry declares, or the `Application` constructor refuses the document. `getPublicDetailFields(userType)` returns the list, empty for a type without one.
+
+Access tokens carry a user's `id`, `username`, `userType`, `authProviders` and `appId` (`NexxusTokenUser`), never their `details`.
 
 ### Application models
 

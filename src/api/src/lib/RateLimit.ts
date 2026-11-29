@@ -14,6 +14,7 @@ export type NexxusApiRateLimitedRoute =
   | 'POST /auth/logout'
   | 'POST /user/register'
   | 'GET /user/me'
+  | 'GET /user/profile/{userId}'
   | 'PUT /user'
   | 'POST /device/register'
   | 'GET /device/list'
@@ -62,6 +63,8 @@ export class NexxusApiRateLimit {
     'POST /auth/logout': 5,
     'POST /user/register': 5,
     'GET /user/me': 60,
+    // One request per profile, and a screen can show many.
+    'GET /user/profile/{userId}': 240,
     'PUT /user': 60,
     'POST /device/register': 5,
     'GET /device/list': 10,

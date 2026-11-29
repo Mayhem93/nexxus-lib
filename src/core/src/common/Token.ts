@@ -8,15 +8,14 @@ import type { NexxusApplication } from '../models/Application';
 import type { INexxusUser } from '../models/User';
 
 /**
- * The principal carried by a token from an application with authentication.
+ * The principal carried by a token from an application with authentication:
+ * who the user is, without their `details`, so a token doesn't grow with them.
  *
- * Note what is NOT here: `iat`, `exp`, `aud` and `iss`. Those are registered
- * claims and they sit at the token's root, not inside `user` — a distinction
- * worth keeping visible, because this object is handed to clients verbatim by
- * `/user/me`.
+ * Note what else is NOT here: `iat`, `exp`, `aud` and `iss`. Those are
+ * registered claims and they sit at the token's root, not inside `user`.
  */
 export type NexxusTokenUser =
-  & Pick<INexxusUser, 'username' | 'userType' | 'authProviders' | 'details' | 'appId'>
+  & Pick<INexxusUser, 'username' | 'userType' | 'authProviders' | 'appId'>
   & { id: string };
 
 /**
@@ -86,8 +85,20 @@ export class NexxusToken {
    *
    * `aud` is taken from the application rather than from the claims, so a token
    * is always stamped with the app that actually issued it.
+   *
+   * The user's fields are copied one by one: what a caller hands over can hold
+   * more, such as a whole account with its `details`, and none of the rest
+   * belongs in a token.
    */
-  public static issue(app: NexxusApplication, claims: NexxusTokenMint): string {
+  public static issue(app: NexxusApplication, { appId, deviceId, user }: NexxusTokenMint): string {
+    const claims: NexxusTokenMint = { appId, deviceId };
+
+    if (user) {
+      const { id, username, userType, authProviders } = user;
+
+      claims.user = { id, username, userType, authProviders, appId: user.appId };
+    }
+
     return jwt.sign(claims, app.getSigningSecret(), {
       expiresIn: app.getJwtExpiresIn(),
       issuer: NexxusToken.ISSUER,

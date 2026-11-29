@@ -134,18 +134,18 @@ describe('NexxusApplication auth + acl', () => {
       .toThrow(/userDetailSchema/);
   });
 
-  it('force-injects the default user type with the framework default role', () => {
-    const app = new NexxusApplication(withAuth());
+  it('adds the default user type, with the framework default role, when none are declared', () => {
+    for (const userTypes of [ undefined, {} ]) {
+      const app = new NexxusApplication(withAuth({ userTypes }));
 
-    expect(app.getUserTypes()?.default).toEqual({ roles: [DEFAULT_ACL_ROLE_ID] });
+      expect(app.getUserTypes()).toEqual({ default: { roles: [DEFAULT_ACL_ROLE_ID] } });
+    }
   });
 
-  it('preserves operator-supplied user types and still injects default', () => {
+  it('keeps declared user types as they are, without adding default', () => {
     const app = new NexxusApplication(withAuth({ userTypes: { driver: { roles: ['DriverRole'] } } }));
-    const userTypes = app.getUserTypes()!;
 
-    expect(userTypes.driver).toEqual({ roles: ['DriverRole'] });
-    expect(userTypes.default).toEqual({ roles: [DEFAULT_ACL_ROLE_ID] });
+    expect(app.getUserTypes()).toEqual({ driver: { roles: ['DriverRole'] } });
   });
 
   it('defaults auth.acl to false → isAclEnabled() is false', () => {
@@ -214,6 +214,67 @@ describe('NexxusApplication auth + acl', () => {
     expect(new NexxusApplication(withAuth()).hasAuthEnabled()).toBe(true);
     expect(new NexxusApplication(makeData()).hasAuthEnabled()).toBe(false);
     expect(new NexxusApplication(makeData()).getUserTypes()).toBeNull();
+  });
+});
+
+describe('NexxusApplication user types — public details', () => {
+  /** Default users have three details and drivers one; the user types are the test's. */
+  const withPublic = (userTypes: Record<string, unknown>): INexxusApplication => withAuth({
+    userDetailSchema: {
+      default: {
+        displayName: { type: 'string' },
+        phone: { type: 'string' },
+        address: { type: 'object', properties: { city: { type: 'string' } } },
+      },
+      driver: { license: { type: 'string' } },
+    },
+    userTypes,
+  });
+
+  it('keeps a user type\'s public fields', () => {
+    const app = new NexxusApplication(withPublic({ driver: { roles: [ 'DriverRole' ], public: [ 'license' ] } }));
+
+    expect(app.getUserTypes()!.driver).toEqual({ roles: [ 'DriverRole' ], public: [ 'license' ] });
+    expect(app.getPublicDetailFields('driver')).toEqual([ 'license' ]);
+  });
+
+  it('keeps a declared default type\'s own roles and public fields', () => {
+    const app = new NexxusApplication(withPublic({ default: { roles: [ 'Other' ], public: [ 'displayName', 'address' ] } }));
+
+    expect(app.getUserTypes()!.default).toEqual({ roles: [ 'Other' ], public: [ 'displayName', 'address' ] });
+    expect(app.getPublicDetailFields('default')).toEqual([ 'displayName', 'address' ]);
+  });
+
+  it('shows no fields for a type without a public list, or one the application does not declare', () => {
+    const app = new NexxusApplication(withPublic({ driver: {} }));
+
+    for (const userType of [ 'default', 'driver', 'ghost', 'constructor' ]) {
+      expect(app.getPublicDetailFields(userType)).toEqual([]);
+    }
+  });
+
+  it('rejects a public list that is not an array of strings', () => {
+    for (const bad of [ 'displayName', [ 'displayName', 5 ], { displayName: true } ]) {
+      expect(() => new NexxusApplication(withPublic({ default: { public: bad } })))
+        .toThrow('Application "auth.userTypes.default.public" must be an array of strings');
+    }
+  });
+
+  it('rejects the fields the type\'s detail schema does not declare, naming each', () => {
+    // A nested path and a reserved `$` field aren't declared top-level fields either.
+    expect(() => new NexxusApplication(withPublic({ default: { public: [ 'displayName', 'ghost', 'address.city', '$auth_google' ] } })))
+      .toThrow(
+        'Application "auth.userTypes.default.public" names field(s) "ghost", "address.city", "$auth_google" '
+        + 'that "auth.userDetailSchema.default" doesn\'t declare'
+      );
+  });
+
+  it('checks each type against its own detail schema', () => {
+    // `license` is the driver's, not the default type's.
+    expect(() => new NexxusApplication(withPublic({ default: { public: [ 'license' ] } }))).toThrow(/names field\(s\) "license"/);
+    // A type with no detail schema has nothing to show.
+    expect(() => new NexxusApplication(withPublic({ courier: { public: [ 'license' ] } })))
+      .toThrow('Application "auth.userTypes.courier.public" names field(s) "license" that "auth.userDetailSchema.courier" doesn\'t declare');
   });
 });
 

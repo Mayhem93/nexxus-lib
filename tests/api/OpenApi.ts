@@ -165,6 +165,7 @@ describe('openapi.yaml', () => {
       'GET /device/list',
       'GET /model/{id}',
       'GET /user/me',
+      'GET /user/profile/{userId}',
       'POST /auth/logout',
       'POST /auth/refresh',
       'POST /auth/{strategy}',

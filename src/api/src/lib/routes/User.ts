@@ -27,6 +27,7 @@ import {
   NexxusJsonPatch,
   NexxusUser,
   isReservedUserDetailField,
+  type INexxusUser,
   type NexxusJsonPatchConstructor,
   type NexxusJsonPatchMetadata,
   type NexxusJsonPatchOperation,
@@ -63,6 +64,12 @@ interface UserUpdateRequest extends NexxusApiRequest {
   body: UserUpdateRequestBody;
 }
 
+interface UserProfileRequest extends NexxusApiRequest {
+  params: {
+    userId: string;
+  };
+}
+
 export default class UserRoute extends NexxusApiBaseRoute {
   /**
    * `username` included: OAuth strategies find an account by its username (the
@@ -70,6 +77,9 @@ export default class UserRoute extends NexxusApiBaseRoute {
    * a rename couldn't be checked against the usernames already taken.
    */
   private static readonly forbiddenUpdatePaths = ['username', 'userType', 'authProviders', 'devices', 'createdAt', 'updatedAt'];
+
+  /** What an update has its write return, to answer with the account as stored after it. */
+  private static readonly ACCOUNT_FIELDS: ReadonlySet<string> = new Set([ 'username', 'userType', 'authProviders', 'details', 'appId' ]);
 
   /**
    * Whether a patch path targets something the user may not write.
@@ -108,6 +118,12 @@ export default class UserRoute extends NexxusApiBaseRoute {
       NexxusApiRateLimit.limiter('GET /user/me'),
       this.me.bind(this) as RequestHandler
     );
+    this.router.get('/profile/:userId',
+      AuthMiddleware as RequestHandler,
+      RequiresUserMiddleware as RequestHandler,
+      NexxusApiRateLimit.limiter('GET /user/profile/{userId}'),
+      this.profile.bind(this) as RequestHandler<UserProfileRequest['params']>
+    );
     this.router.put('/',
       AuthMiddleware as RequestHandler,
       RequiresUserMiddleware as RequestHandler,
@@ -116,14 +132,41 @@ export default class UserRoute extends NexxusApiBaseRoute {
     );
   }
 
-  private me(req: NexxusApiRequest, res: NexxusApiResponse): Promise<void> {
-    // The registered claims (iat/exp/aud/iss) sit on the token, not inside its
-    // `user` claim, so there is nothing to strip out here.
-    NexxusApi.logger.debug('Fetching current user data', { user: req.user }, 'UserRoute');
+  /** The signed-in user's account as stored now: the token doesn't carry its `details`. */
+  private async me(req: NexxusApiRequest, res: NexxusApiResponse): Promise<void> {
+    const appId = req.headers['nxx-app-id'] as string;
+    // Non-null: RequiresUserMiddleware is wired on this route.
+    const userId = req.user!.id;
+    const stored = (await NexxusApi.database.getItems({ ids: [ userId ], type: 'user', appId })).get(userId);
 
-    res.status(200).json(req.user);
+    // The token outlived the account.
+    if (!stored) {
+      throw new NotFoundException(`User "${userId}" no longer exists`);
+    }
 
-    return Promise.resolve();
+    res.status(200).json(NexxusAuthStrategy.convertToApiAccount(stored.getData()));
+  }
+
+  /**
+   * A user's public profile, for any signed-in user of the application: their
+   * `id`, and the `details` fields their user type makes public that they have
+   * set.
+   */
+  private async profile(req: UserProfileRequest, res: NexxusApiResponse): Promise<void> {
+    const appId = req.headers['nxx-app-id'] as string;
+    // Non-null: AppExistsMiddleware is wired on this router.
+    const app = NexxusApi.getStoredApp(appId)!;
+    const { userId } = req.params;
+    const stored = (await NexxusApi.database.getItems({ ids: [ userId ], type: 'user', appId })).get(userId);
+
+    if (!stored) {
+      throw new NotFoundException(`User "${userId}" not found`);
+    }
+
+    const { id, userType, details = {} } = stored.getData();
+    const shown = app.getPublicDetailFields(userType).filter(field => Object.hasOwn(details, field));
+
+    res.status(200).json({ id, details: Object.fromEntries(shown.map(field => [ field, details[field] ])) });
   }
 
   private async register(req: UserRegisterRequest, res: NexxusApiResponse): Promise<void> {
@@ -183,7 +226,7 @@ export default class UserRoute extends NexxusApiBaseRoute {
           throw new UserAlreadyExistsException('User with this username already exists');
         }
 
-        await localStrategy.sendSessionForExistingUser(res, NexxusAuthStrategy.convertToApiUser(existingUser));
+        await localStrategy.sendSessionForExistingUser(res, NexxusAuthStrategy.convertToApiAccount(existingUser.getData()));
 
         return;
       }
@@ -216,13 +259,14 @@ export default class UserRoute extends NexxusApiBaseRoute {
       // The device is already decided, so this only issues its tokens and writes
       // the response — the id travels outward from here, and the client hints with
       // it when it later authenticates.
-      await localStrategy.sendSession(res, NexxusAuthStrategy.convertToApiUser(user), device, { accountCreated: true });
+      await localStrategy.sendSession(res, NexxusAuthStrategy.convertToApiAccount(user.getData()), device, { accountCreated: true });
     });
   }
 
   /**
    * Apply the request's `patches` to the user's own record, in order, as one
-   * write that also sets `updatedAt`.
+   * write that also sets `updatedAt`, and answer with the account as that write
+   * left it.
    */
   private async update(req: UserUpdateRequest, res: NexxusApiResponse): Promise<void> {
     const patches = NexxusApiBatch.list(req.body.patches, 'patches');
@@ -255,14 +299,14 @@ export default class UserRoute extends NexxusApiBaseRoute {
 
     writes.push(UserRoute.ownPatch({ op: 'replace', path: [ 'updatedAt' ], value: [ new Date() ] }, metadata, userSchema));
 
-    const stored = (await NexxusApi.database.updateItems(writes)).get(user.id);
+    const stored = (await NexxusApi.database.updateItems(writes, { returnFields: UserRoute.ACCOUNT_FIELDS })).get(user.id);
 
     // The token outlived the account.
     if (!stored) {
       throw new NotFoundException(`User "${user.id}" no longer exists`);
     }
 
-    res.status(200).json({ message: 'User updated successfully' });
+    res.status(200).json(NexxusAuthStrategy.convertToApiAccount(stored as INexxusUser));
   }
 
   /**

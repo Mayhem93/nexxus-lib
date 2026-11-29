@@ -34,13 +34,17 @@ info:
 
     - **`token`** — the access token, sent as `Authorization: Bearer`. It always
       names a **device**, and additionally names a **user** when the application
-      has authentication enabled. It expires after the application's
-      `session.jwtExpiresIn` (one hour by default). There is no device header —
-      the device is part of the token.
+      has authentication enabled: the user's `id`, `username`, `userType`,
+      `authProviders` and `appId`, without `details`. It expires after the
+      application's `session.jwtExpiresIn` (one hour by default). There is no
+      device header — the device is part of the token.
     - **`refreshToken`** — exchanged at `POST /auth/refresh` for the next pair,
       before the access token expires. Each refresh replaces it. It stops working
       `session.refreshTokenExpiresIn` after the session was issued (30 days by
       default), or at `POST /auth/logout`.
+
+    The sign-in replies, `GET /user/me` and `PUT /user` return the whole
+    account, `details` included (see `User`).
 
     ### Request bodies
 
@@ -87,7 +91,7 @@ info:
     | `GET /user/me`, `PUT /user`, `POST /model`, `DELETE /model`, `POST /subscription`, `DELETE /subscription` | 60 |
     | `POST /model/{type}/search`, `PUT /model` | 90 |
     | `POST /model/count` | 120 |
-    | `GET /model/{id}` | 240 |
+    | `GET /model/{id}`, `GET /user/profile/{userId}` | 240 |
 
     A request over the limit is not carried out: it is answered
     `429 TooManyRequestsException`, with `Retry-After` in seconds. Every
@@ -313,8 +317,7 @@ paths:
         old. The old one is still accepted for a few seconds; presenting it after
         that ends the session.
 
-        The new access token carries the user as currently stored, so it reflects
-        changes made through `PUT /user`.
+        The new access token carries the user as currently stored.
       security: []
       parameters:
         - $ref: '#/components/parameters/AppId'
@@ -480,18 +483,14 @@ paths:
   /user/me:
     get:
       tags: [ Users ]
-      summary: The authenticated user
+      summary: The authenticated user's account
       description: |
-        Returns the user the token names.
-
-        Reads the token, not the stored record. A change made through
-        `PUT /user` appears here once the client refreshes its session
-        (`POST /auth/refresh`) or signs in again.
+        Returns the account of the user the token names, as currently stored.
       parameters:
         - $ref: '#/components/parameters/AppId'
       responses:
         '200':
-          description: The user the token names.
+          description: The account.
           content:
             application/json:
               schema:
@@ -512,7 +511,73 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/AppNotFound'
+          description: |
+            No application matches the `nxx-app-id` header, or the user the
+            token names no longer exists.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      error:
+                        enum: [ ApplicationNotFoundException, NotFoundException ]
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /user/profile/{userId}:
+    get:
+      tags: [ Users ]
+      summary: A user's public profile
+      description: |
+        Returns a user's `id` and public `details`: the fields the application
+        lists in `auth.userTypes.<type>.public` for the user's type, of those
+        the user has set. Any signed-in user of the application can read any
+        user's profile.
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+        - name: userId
+          in: path
+          required: true
+          description: The user's id.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The profile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '400':
+          description: |
+            The token names no user. An application without authentication has
+            no users.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      error:
+                        const: InvalidAuthMethodException
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: |
+            No application matches the `nxx-app-id` header, or the application
+            has no user with that id.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      error:
+                        enum: [ ApplicationNotFoundException, NotFoundException ]
         '429':
           $ref: '#/components/responses/TooManyRequests'
 
@@ -554,14 +619,11 @@ paths:
                     $ref: '#/components/schemas/JsonPatch'
       responses:
         '200':
-          description: The patches were applied.
+          description: The patches were applied. The account, as the update left it.
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
+                $ref: '#/components/schemas/User'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1250,8 +1312,8 @@ components:
       bearerFormat: JWT
       description: |
         The access token. Issued by `/user/register`, `/auth/{strategy}`,
-        `/device/register` and `/auth/refresh`. Names a device, and a user where
-        the application has authentication.
+        `/device/register` and `/auth/refresh`. Names a device, and a user
+        without its `details` where the application has authentication.
 
   parameters:
     AppId:
@@ -1346,7 +1408,8 @@ components:
     User:
       type: object
       description: |
-        The user as carried by the token. Never includes a password.
+        A user's account. Never includes a password. The access token names the
+        same user, without `details`.
       properties:
         id:
           type: string
@@ -1387,6 +1450,20 @@ components:
         Every key beginning with `$` is reserved. Sending one to
         `/user/register`, or patching one through `PUT /user`, is a `400`.
       additionalProperties: true
+
+    UserProfile:
+      type: object
+      description: What any signed-in user of the application sees of a user.
+      properties:
+        id:
+          type: string
+        details:
+          type: object
+          description: |
+            The user's public details: the fields the application lists in
+            `auth.userTypes.<type>.public` for the user's type, of those the
+            user has set.
+          additionalProperties: true
 
     AppModel:
       type: object
@@ -1551,8 +1628,8 @@ components:
   responses:
     Session:
       description: |
-        The session's two tokens, the device they are bound to, and the user they
-        name.
+        The session's two tokens, the device they are bound to, and the account
+        of the user they name.
       content:
         application/json:
           schema:
@@ -1572,12 +1649,7 @@ components:
                   name:
                     type: string
               user:
-                type: object
-                properties:
-                  id:
-                    type: string
-                  username:
-                    type: string
+                $ref: '#/components/schemas/User'
               accountCreated:
                 type: boolean
                 description: |

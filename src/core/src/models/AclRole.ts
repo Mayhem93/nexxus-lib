@@ -18,8 +18,8 @@ export type INexxusAclRole =
 
 /**
  * Id (== role name) of the framework-provided default role. Referenced by the
- * `default` user type, which the `NexxusApplication` constructor wires up
- * automatically when auth is enabled.
+ * `default` user type the `NexxusApplication` constructor adds to an
+ * application with auth that declares no user types.
  */
 export const DEFAULT_ACL_ROLE_ID = 'DefaultFullAccess';
 

@@ -178,7 +178,10 @@ describe('NexxusLocalAuthStrategy.handleAuth', () => {
 
     expect(res.status).toBe(200);
     expect(NexxusToken.verify(app, res.body.token).deviceId).toBe(res.body.device.id);
-    expect(res.body.user).toEqual({ id: 'u1', username: 'ann' });
+    // The account as stored, without its password hash.
+    expect(res.body.user).toEqual({
+      id: 'u1', username: 'ann', userType: 'default', authProviders: [ 'local' ], details: {}, appId: 'app1',
+    });
   });
 
   it('reuses the device the client hinted at', async () => {

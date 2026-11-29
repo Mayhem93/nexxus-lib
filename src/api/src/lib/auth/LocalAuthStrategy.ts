@@ -1,5 +1,5 @@
 import NexxusAuthStrategy from './AuthStrategy';
-import { NexxusApiUser, NexxusApi } from '../Api';
+import { NexxusApiAccount, NexxusApi } from '../Api';
 import { UserAuthenticationFailedException } from '../Exceptions';
 
 import passport from 'passport';
@@ -12,7 +12,7 @@ import * as path from 'node:path';
  * — passport types it as its own `IVerifyOptions`, but we hand it an exception,
  * which `handleAuth` reads the message off.
  */
-export type LocalVerifyDone = (err: unknown, user?: NexxusApiUser | false, info?: unknown) => void;
+export type LocalVerifyDone = (err: unknown, user?: NexxusApiAccount | false, info?: unknown) => void;
 
 export default class NexxusLocalAuthStrategy extends NexxusAuthStrategy {
   readonly name = 'local';
@@ -50,7 +50,7 @@ export default class NexxusLocalAuthStrategy extends NexxusAuthStrategy {
   protected async verifyCredentials(
     username: string,
     password: string,
-    done: (err: unknown, user?: NexxusApiUser | false, info?: unknown) => void
+    done: (err: unknown, user?: NexxusApiAccount | false, info?: unknown) => void
   ): Promise<void> {
     try {
       const user = await this.findUserByUsername(username);
@@ -65,14 +65,14 @@ export default class NexxusLocalAuthStrategy extends NexxusAuthStrategy {
         return done(null, false, new UserAuthenticationFailedException('Invalid credentials'));
       }
 
-      return done(null, NexxusAuthStrategy.convertToApiUser(user));
+      return done(null, NexxusAuthStrategy.convertToApiAccount(user.getData()));
     } catch (error) {
       return done(error);
     }
   }
 
   async handleAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-    passport.authenticate(this.passportName, { session: false }, (err: any, user?: NexxusApiUser, info?: any) => {
+    passport.authenticate(this.passportName, { session: false }, (err: any, user?: NexxusApiAccount, info?: any) => {
       if (err) {
         return next(err);
       }

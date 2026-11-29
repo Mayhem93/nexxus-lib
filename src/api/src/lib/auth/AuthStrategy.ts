@@ -1,4 +1,4 @@
-import { NexxusApi, NexxusApiUser } from '../Api';
+import { NexxusApi, NexxusApiAccount } from '../Api';
 
 import { NexxusUsernameLock, type NexxusDevice } from '@mayhem93/nexxus-redis';
 import { NexxusApiDeviceRegistration, type NexxusDeviceHint } from '../DeviceRegistration';
@@ -297,8 +297,9 @@ export default abstract class NexxusAuthStrategy<T extends NexxusBaseAuthStrateg
 
   /**
    * Write the session response for a device the caller has already decided on:
-   * issue its tokens and hand back tokens, device and user, and whether this
-   * request created the account.
+   * issue its tokens and hand back tokens, device and account, and whether this
+   * request created the account. The tokens carry the user without its
+   * `details`; the reply's `user` is the whole account, for the client to keep.
    *
    * `accountCreated` is the only way a client can tell a registration from a
    * sign-in: `/user/register` signs in to an account that already exists when
@@ -310,7 +311,7 @@ export default abstract class NexxusAuthStrategy<T extends NexxusBaseAuthStrateg
    */
   public async sendSession(
     res: Response,
-    user: NexxusApiUser,
+    user: NexxusApiAccount,
     device: NexxusDevice,
     { accountCreated }: { accountCreated: boolean }
   ): Promise<void> {
@@ -321,10 +322,7 @@ export default abstract class NexxusAuthStrategy<T extends NexxusBaseAuthStrateg
       token,
       refreshToken,
       device: { id, name },
-      user: {
-        id: user.id,
-        username: user.username
-      },
+      user,
       accountCreated
     });
   }
@@ -343,7 +341,7 @@ export default abstract class NexxusAuthStrategy<T extends NexxusBaseAuthStrateg
    */
   public async sendSessionForExistingUser(
     res: Response,
-    user: NexxusApiUser,
+    user: NexxusApiAccount,
     deviceHint?: NexxusDeviceHint
   ): Promise<void> {
     const device = await NexxusApiDeviceRegistration.resolveDevice(this.app, user.id, deviceHint);
@@ -364,7 +362,7 @@ export default abstract class NexxusAuthStrategy<T extends NexxusBaseAuthStrateg
    * No hint parameter: there is no device to reuse, so the signature refuses to
    * carry the question.
    */
-  public async sendSessionForNewUser(res: Response, user: NexxusApiUser): Promise<void> {
+  public async sendSessionForNewUser(res: Response, user: NexxusApiAccount): Promise<void> {
     const device = await NexxusApiDeviceRegistration.createDeviceForUser(this.appId, user.id);
 
     // Created a moment ago, gone by the time its device was recorded.
@@ -627,28 +625,30 @@ export default abstract class NexxusAuthStrategy<T extends NexxusBaseAuthStrateg
   }
 
   /**
-   * Public so routes that authenticate a user outside a strategy
-   * (`/user/register`) can shape it the same way.
+   * A stored user as the account clients get: what `/user/me`, `PUT /user` and
+   * the sign-in replies answer. Its tokens carry the same, minus `details`.
+   * Public so the routes that answer an account outside a strategy can shape it
+   * the same way.
    *
-   * Reserved `$` details are stripped. This object becomes the token's `user`
-   * claim, so it travels in the Authorization header of every request and is
-   * returned verbatim by `/user/me` — provider bookkeeping belongs in neither.
-   * `authProviders` already tells a client which providers are linked, which is
-   * the only part of it a client has any use for.
+   * Reserved `$` details are stripped: provider bookkeeping is no client's
+   * business. `authProviders` already tells a client which providers are linked,
+   * which is the only part of it a client has any use for.
+   *
+   * Takes the user's data rather than a `NexxusUser`, so `PUT /user` can shape
+   * the fields its write returns.
    */
-  public static convertToApiUser(user: NexxusUser): NexxusApiUser {
-    const data = user.getData();
+  public static convertToApiAccount(user: INexxusUser): NexxusApiAccount {
     const details = Object.fromEntries(
-      Object.entries(data.details ?? {}).filter(([ field ]) => !isReservedUserDetailField(field))
+      Object.entries(user.details ?? {}).filter(([ field ]) => !isReservedUserDetailField(field))
     );
 
     return {
-      id: data.id!,
-      username: data.username,
-      userType: data.userType,
-      authProviders: data.authProviders,
+      id: user.id!,
+      username: user.username,
+      userType: user.userType,
+      authProviders: user.authProviders,
       details,
-      appId: data.appId
+      appId: user.appId
     };
   }
 

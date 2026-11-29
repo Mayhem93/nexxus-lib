@@ -17,7 +17,7 @@ import type { RequestHandler } from 'express';
 
 const USER = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
+  authProviders: [ 'local' ], appId: 'app1',
 } as NexxusTokenUser;
 
 /** Reports exactly what the middleware established on the request. */
@@ -186,8 +186,6 @@ describe('AuthMiddleware — valid token', () => {
   });
 
   it('carries the user claim through verbatim', async () => {
-    // `/user/me` hands `req.user` straight back to the client, so whatever the
-    // middleware puts here IS the response body of that endpoint.
     const app = seedApp(makeAuthApp());
     const token = NexxusToken.issue(app, { appId: 'app1', deviceId: 'd1', user: USER });
 

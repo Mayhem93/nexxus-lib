@@ -12,7 +12,7 @@ import { NexxusUsernameLock } from '@mayhem93/nexxus-redis';
 
 import NexxusAuthStrategy, { type NexxusAuthStatePayload } from '../../src/api/src/lib/auth/AuthStrategy';
 import { InvalidParametersException, ServiceUnavailableException } from '../../src/api/src/lib/Exceptions';
-import type { NexxusApiUser } from '../../src/api/src/lib/Api';
+import type { NexxusApiAccount } from '../../src/api/src/lib/Api';
 
 import { installApiStatics, seedApp, makeAuthApp, dbState, startTestServer, type TestServer } from './harness';
 import { installFakeRedis } from '../redis/helpers';
@@ -65,10 +65,11 @@ class TestStrategy extends NexxusAuthStrategy {
 
 const STATE: NexxusAuthStatePayload = { appId: 'app1', userType: 'default', nonce: 'n1' };
 
-const USER = {
+/** The account a sign-in hands to `sendSession`. */
+const ACCOUNT: NexxusApiAccount = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
-} as NexxusApiUser;
+  authProviders: [ 'local' ], details: { age: 30 }, appId: 'app1',
+};
 
 /** The app, with this strategy's `$auth_test` namespace registered as the API does at boot. */
 function authApp(overrides: Record<string, unknown> = {}): NexxusApplication {
@@ -308,38 +309,37 @@ describe('NexxusAuthStrategy — own auth details', () => {
   });
 });
 
-describe('NexxusAuthStrategy.convertToApiUser', () => {
+describe('NexxusAuthStrategy.convertToApiAccount', () => {
   beforeEach(() => { installApiStatics(); });
 
   it('projects the fields a client needs', () => {
-    expect(NexxusAuthStrategy.convertToApiUser(storedUser({ details: { age: 30 } }))).toEqual({
+    expect(NexxusAuthStrategy.convertToApiAccount(storedUser({ details: { age: 30 } }).getData())).toEqual({
       id: 'u1', username: 'ann', userType: 'default',
       authProviders: [ 'local' ], details: { age: 30 }, appId: 'app1',
     });
   });
 
   it('never carries the password hash', () => {
-    const user = NexxusAuthStrategy.convertToApiUser(storedUser({ password: 'hashed' } as never));
+    const account = NexxusAuthStrategy.convertToApiAccount(storedUser({ password: 'hashed' } as never).getData());
 
-    expect(user).not.toHaveProperty('password');
+    expect(account).not.toHaveProperty('password');
   });
 
   /**
-   * This object becomes the token's `user` claim, so it rides in the
-   * Authorization header of every request and is returned verbatim by
-   * `/user/me`. Provider bookkeeping belongs in neither — `authProviders`
-   * already tells a client which providers are linked.
+   * The account is what `/user/me`, `PUT /user` and the sign-in replies answer.
+   * Provider bookkeeping is no client's business — `authProviders` already
+   * tells a client which providers are linked.
    */
   it('strips reserved $ details', () => {
-    const user = NexxusAuthStrategy.convertToApiUser(storedUser({
+    const account = NexxusAuthStrategy.convertToApiAccount(storedUser({
       details: { age: 30, $auth_google: { id: 'g1' }, $auth_test: { nickname: 'ann' } },
-    }));
+    }).getData());
 
-    expect(user.details).toEqual({ age: 30 });
+    expect(account.details).toEqual({ age: 30 });
   });
 
   it('tolerates a user with no details at all', () => {
-    expect(NexxusAuthStrategy.convertToApiUser(storedUser({ details: undefined })).details).toEqual({});
+    expect(NexxusAuthStrategy.convertToApiAccount(storedUser({ details: undefined }).getData()).details).toEqual({});
   });
 });
 
@@ -562,7 +562,7 @@ describe('NexxusAuthStrategy.sendSessionForExistingUser', () => {
 
     server = await startTestServer(app => {
       app.post('/login', (async (req, res) => {
-        await strategy.sendSessionForExistingUser(res, USER, req.body?.device);
+        await strategy.sendSessionForExistingUser(res, ACCOUNT, req.body?.device);
       }) as RequestHandler);
     });
   });
@@ -575,13 +575,21 @@ describe('NexxusAuthStrategy.sendSessionForExistingUser', () => {
     body: JSON.stringify(device ? { device } : {}),
   });
 
-  it('returns both tokens, the device they are bound to, and the user', async () => {
+  it('returns both tokens, the device they are bound to, and the account', async () => {
     const res = await login();
 
     expect(res.status).toBe(200);
     expect(res.body.device.id).toEqual(expect.any(String));
     expect(res.body.refreshToken).toMatch(new RegExp(`^${res.body.device.id}\\.`));
-    expect(res.body.user).toEqual({ id: 'u1', username: 'ann' });
+    expect(res.body.user).toEqual(ACCOUNT);
+  });
+
+  it('keeps the account\'s details out of the token', async () => {
+    const res = await login();
+
+    expect(NexxusToken.verify(authApp(), res.body.token).user).toEqual({
+      id: 'u1', username: 'ann', userType: 'default', authProviders: [ 'local' ], appId: 'app1',
+    });
   });
 
   it('reports that the account already existed', async () => {
@@ -613,12 +621,6 @@ describe('NexxusAuthStrategy.sendSessionForExistingUser', () => {
     expect(res.body.device.id).not.toBe('a-device-that-was-reaped');
   });
 
-  it('never returns the password or the full user record', async () => {
-    const res = await login();
-
-    expect(Object.keys(res.body.user)).toEqual([ 'id', 'username' ]);
-  });
-
   it('401s when the account is deleted before its device is recorded', async () => {
     dbState.missingIds = [ 'u1' ];
 
@@ -640,7 +642,7 @@ describe('NexxusAuthStrategy.sendSessionForNewUser', () => {
 
     server = await startTestServer(app => {
       app.post('/signup', (async (_req, res) => {
-        await strategy.sendSessionForNewUser(res, USER);
+        await strategy.sendSessionForNewUser(res, ACCOUNT);
       }) as RequestHandler);
     });
   });

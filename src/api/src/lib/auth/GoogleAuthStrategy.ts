@@ -1,7 +1,7 @@
 import NexxusAuthStrategy, { NexxusBaseAuthStrategyConfig } from './AuthStrategy';
 import {
   NexxusApi,
-  NexxusApiUser,
+  NexxusApiAccount,
   NexxusApiRequest,
   NexxusApiResponse
 } from '../Api';
@@ -68,7 +68,7 @@ export default class NexxusGoogleAuthStrategy extends NexxusAuthStrategy<NexxusG
     // `info` is Passport's third slot. Used here to pass out whether this
     // sign-in created the account, which the callback needs to decide whether a
     // device hint may be honoured.
-    done: (err: unknown, user?: NexxusApiUser | false, info?: { status: 'found' | 'created' }) => void
+    done: (err: unknown, user?: NexxusApiAccount | false, info?: { status: 'found' | 'created' }) => void
   ): Promise<void> {
     try {
       // Set by handleCallback AFTER the state signature was verified and its
@@ -139,16 +139,16 @@ export default class NexxusGoogleAuthStrategy extends NexxusAuthStrategy<NexxusG
           throw new UserAuthenticationFailedException(`User "${metadata.id}" no longer exists`);
         }
 
-        // Mirror it so the token this login mints says the account is linked —
-        // the patch is applied asynchronously by the writer, and re-reading
-        // just to learn what we already know would be a wasted round trip.
+        // Mirror it so the token and the account this login answers say the
+        // account is linked — re-reading just to learn what we already know
+        // would be a wasted round trip.
         user.getData().authProviders.push('google');
       }
 
       // `status` rides along in Passport's `info` slot because the callback is
       // the only place that knows whether this sign-in created the account, and
       // that decides whether a device hint may be honoured at all.
-      return done(null, NexxusAuthStrategy.convertToApiUser(user), { status });
+      return done(null, NexxusAuthStrategy.convertToApiAccount(user.getData()), { status });
     } catch (error) {
       return done(error);
     }
@@ -206,7 +206,7 @@ export default class NexxusGoogleAuthStrategy extends NexxusAuthStrategy<NexxusG
     (req as NexxusApiRequest).authState = { appId: payload.appId, userType: payload.userType };
 
     // Handle Google's callback (browser was redirected here by Google)
-    passport.authenticate(this.passportName, { session: false }, (err: any, user: NexxusApiUser, info: any) => {
+    passport.authenticate(this.passportName, { session: false }, (err: any, user: NexxusApiAccount, info: any) => {
       if (err) {
         return next(err);
       }

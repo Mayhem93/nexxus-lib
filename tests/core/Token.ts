@@ -30,7 +30,7 @@ const deviceOnly: NexxusTokenMint = { appId: 'app1', deviceId: 'd1' };
 
 const USER = {
   id: 'u1', username: 'ann', userType: 'default',
-  authProviders: [ 'local' ], details: {}, appId: 'app1',
+  authProviders: [ 'local' ], appId: 'app1',
 } as never;
 
 /** Claims as they actually sit in the token, without verifying anything. */
@@ -54,6 +54,13 @@ describe('NexxusToken.issue', () => {
     const claims = NexxusToken.verify(app, NexxusToken.issue(app, { ...deviceOnly, user: USER }));
 
     expect(claims.user).toMatchObject({ id: 'u1', username: 'ann' });
+  });
+
+  it('puts only the user\'s own fields in the token, whatever else it is handed', () => {
+    const account = { ...USER as object, details: { age: 30 }, password: 'hash' };
+    const claims = decode(NexxusToken.issue(makeApp(), { ...deviceOnly, user: account as never }));
+
+    expect(claims.user).toEqual({ id: 'u1', username: 'ann', userType: 'default', authProviders: [ 'local' ], appId: 'app1' });
   });
 
   it('signs with the application\'s own key', () => {

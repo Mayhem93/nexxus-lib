@@ -56,10 +56,16 @@ export interface NexxusUserTypeConfig {
   /**
    * ACL role names granted to users of this type. Each name must resolve to a
    * role loaded for the app (a persisted `acl` document or the framework
-   * default). The constructor grants the `default` user type the framework
-   * default role automatically.
+   * default). When the application declares no user types, the constructor
+   * adds a `default` type with the framework default role.
    */
   roles?: string[];
+  /**
+   * The `details` fields a user of this type shows on their public profile:
+   * top-level fields this type's `auth.userDetailSchema` entry declares. None
+   * when absent.
+   */
+  public?: string[];
 }
 
 /**
@@ -80,10 +86,10 @@ export interface NexxusUserTypeConfig {
 export interface NexxusApplicationAuthConfig {
   strategies: Record<string, unknown>;
   /**
-   * Per-user-type config, keyed by user type name. When auth is enabled
-   * the `NexxusApplication` constructor force-injects a `default` entry,
-   * so any `hasAuthEnabled()` app is guaranteed at least
-   * `userTypes.default`.
+   * Per-user-type config, keyed by user type name. Missing or empty, the
+   * `NexxusApplication` constructor sets it to a `default` type with the
+   * framework default role. Declared user types are kept as declared, with
+   * nothing added.
    */
   userTypes?: { [userType: string]: NexxusUserTypeConfig };
   /**
@@ -356,22 +362,24 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
         throw new Error('Application "auth.userTypes" must be an object when provided');
       }
 
+      for (const [ userType, config ] of Object.entries(data.auth.userTypes ?? {})) {
+        const detailSchema = Object.hasOwn(data.auth.userDetailSchema, userType) ? data.auth.userDetailSchema[userType] : undefined;
+
+        NexxusApplication.assertPublicFields(userType, config?.public, detailSchema);
+      }
+
       if (data.auth.acl !== undefined && typeof data.auth.acl !== 'boolean') {
         throw new Error('Application "auth.acl" must be a boolean if provided');
       }
 
       data.auth.acl = data.auth.acl ?? false;
 
-      // Rebuild auth with the default user type force-injected. Fresh object
-      // so the caller's `data.auth` isn't mutated. `default` always wins
-      // over an operator-supplied `default` key, matching the previous
-      // behavior on the old top-level `userTypes` shape.
-      this.data.auth = {
-        ...data.auth,
-        userTypes: data.auth.userTypes
-          ? { ...data.auth.userTypes, default: { roles: [DEFAULT_ACL_ROLE_ID] } }
-          : { default: { roles: [DEFAULT_ACL_ROLE_ID] } }
-      };
+      // An application that declares no user types gets `default`, with the
+      // framework default role. Declared ones are kept as they are. Fresh
+      // object, so the caller's `data.auth` isn't mutated.
+      if (Object.keys(data.auth.userTypes ?? {}).length === 0) {
+        this.data.auth = { ...data.auth, userTypes: { default: { roles: [ DEFAULT_ACL_ROLE_ID ] } } };
+      }
     }
 
     //TODO: actually use json schema validation for schema structure
@@ -436,6 +444,30 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
   }
 
   /**
+   * Throws unless a user type's `public` list, when it has one, holds strings
+   * naming top-level fields its detail schema declares. That leaves out nested
+   * paths, and the reserved `$` fields, which no detail schema declares.
+   */
+  private static assertPublicFields(userType: string, fields: unknown, detailSchema: NexxusUserDetailSchema | undefined): void {
+    if (fields === undefined) {
+      return;
+    }
+
+    if (!Array.isArray(fields) || fields.some(field => typeof field !== 'string')) {
+      throw new Error(`Application "auth.userTypes.${userType}.public" must be an array of strings`);
+    }
+
+    const undeclared = fields.filter(field => !Object.hasOwn(detailSchema ?? {}, field));
+
+    if (undeclared.length > 0) {
+      throw new Error(
+        `Application "auth.userTypes.${userType}.public" names field(s) "${undeclared.join('", "')}" `
+        + `that "auth.userDetailSchema.${userType}" doesn't declare`
+      );
+    }
+  }
+
+  /**
    * Detail fields contributed by this app's auth strategies, keyed by their
    * `$auth_<name>` namespace. Populated by whoever instantiates the strategies
    * (the API, at boot) — core can't know the strategy classes, so this is the
@@ -482,12 +514,23 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
   }
 
   /**
-   * Per-user-type config map, or `null` when auth is disabled. The default
-   * user type (`userTypes.default`) is guaranteed to exist when auth is
-   * enabled — the constructor injects it.
+   * Per-user-type config map, or `null` when auth is disabled. For an
+   * application that declares no user types, it holds the `default` type the
+   * constructor adds.
    */
   public getUserTypes(): { [userType: string]: NexxusUserTypeConfig } | null {
     return this.data.auth?.userTypes ?? null;
+  }
+
+  /**
+   * The `details` fields a user of `userType` shows on their public profile:
+   * the type's `public` list. Empty for a type without one, or one this
+   * application doesn't declare.
+   */
+  public getPublicDetailFields(userType: string): readonly string[] {
+    const userTypes = this.getUserTypes() ?? {};
+
+    return Object.hasOwn(userTypes, userType) ? userTypes[userType]!.public ?? [] : [];
   }
 
   public hasAuthEnabled(): boolean {

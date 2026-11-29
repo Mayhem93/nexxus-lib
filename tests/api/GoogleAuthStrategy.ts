@@ -491,7 +491,7 @@ describe('NexxusGoogleAuthStrategy.handleCallback — state gate', () => {
 
   it('completes the login with a token bound to a device', async () => {
     const state = await freshState();
-    const user = NexxusAuthStrategy.convertToApiUser(storedUser());
+    const user = NexxusAuthStrategy.convertToApiAccount(storedUser().getData());
 
     passport.use(strategy.passportName, new FakePassportStrategy({ user }));
 
@@ -503,13 +503,13 @@ describe('NexxusGoogleAuthStrategy.handleCallback — state gate', () => {
 
     expect(payload.token).toEqual(expect.any(String));
     expect(payload.device.id).toEqual(expect.any(String));
-    expect(payload.user).toEqual({ id: 'u1', username: 'ann@example.com' });
+    expect(payload.user).toEqual(user);
   });
 
   it('carries the device hint through the redirect inside the signed state', async () => {
     // Register the device the hint will name, so it can actually be reused.
     const firstState = await freshState();
-    const user = NexxusAuthStrategy.convertToApiUser(storedUser());
+    const user = NexxusAuthStrategy.convertToApiAccount(storedUser().getData());
 
     passport.use(strategy.passportName, new FakePassportStrategy({ user }));
 

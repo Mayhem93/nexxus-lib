@@ -92,14 +92,25 @@ export class FakeDb extends NexxusDatabaseAdapter<any, NexxusDatabaseAdapterEven
     return new Map(collection.map(item => [ item.getData().id, { id: item.getData().id } ]));
   }
 
-  /** As the adapter does: keyed by document id, `null` for one in `missingIds`. */
+  /**
+   * As the adapter does: keyed by document id, `null` for one in `missingIds`.
+   * Each holds the `returnFields` asked for, from the document with that id in
+   * `getItemsResult`, when there is one. The patches aren't applied to them.
+   */
   public async updateItems(patches: any[], options: any): Promise<any> {
     dbState.updateCalls.push({ patches, options });
 
     return new Map(patches.map(p => {
       const id = p.get().metadata.id;
 
-      return [ id, dbState.missingIds.includes(id) ? null : { id } ];
+      if (dbState.missingIds.includes(id)) {
+        return [ id, null ];
+      }
+
+      const stored = dbState.getItemsResult.find((m: any) => m?.getData().id === id)?.getData() ?? {};
+      const returned = [ ...(options?.returnFields ?? []) ].filter((field: string) => field in stored);
+
+      return [ id, { id, ...Object.fromEntries(returned.map((field: string) => [ field, stored[field] ])) } ];
     }));
   }
 

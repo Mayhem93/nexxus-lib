@@ -112,7 +112,7 @@ export class NexxusApiSession {
         throw new InvalidRefreshTokenException('Invalid refresh token');
       }
 
-      user = NexxusAuthStrategy.convertToApiUser(stored);
+      user = NexxusAuthStrategy.convertToApiAccount(stored.getData());
     }
 
     return {
