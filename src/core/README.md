@@ -136,11 +136,13 @@ Anything an app declares under `Application.schema`. Each entry has the shape:
 
 | Kind | Shape |
 | --- | --- |
-| Primitive | `{ type: 'string' \| 'int' \| 'float' \| 'boolean' \| 'date', required?, nullable?, filterable? }` |
+| String | `{ type: 'string', required?, nullable?, filterable?, enum? }` |
+| Other primitive | `{ type: 'int' \| 'float' \| 'boolean' \| 'date', required?, nullable?, filterable? }` |
 | Object | `{ type: 'object', properties: { …nested field defs… }, required?, nullable? }` |
 | Array | `{ type: 'array', arrayType: <primitive> \| 'object', properties? (when arrayType is 'object'), required?, nullable? }` |
 
 - `filterable` applies to **primitive fields only** and defaults to `false`. It gates whether a field may appear in a FilterQuery (see below).
+- `enum` applies to **string fields only**, not to arrays of strings: a non-empty array of the values the field can hold. Any other value fails validation, and `append` and `prepend` aren't allowed on the field. The `Application` constructor refuses an `enum` on any other kind of field, and one that isn't a non-empty array of strings.
 - `date` fields accept a Unix timestamp or ISO string on input and are normalized to integer Unix seconds on write.
 
 **Per-model flags:**
@@ -221,8 +223,8 @@ patch.get();
 | `op` | Allowed field types | Meaning |
 | --- | --- | --- |
 | `replace` | any | overwrite the value |
-| `append` | `array`, `string` | push onto an array / concatenate onto a string |
-| `prepend` | `array`, `string` | unshift onto an array / prepend onto a string |
+| `append` | `array`, `string` without an `enum` | push onto an array / concatenate onto a string |
+| `prepend` | `array`, `string` without an `enum` | unshift onto an array / prepend onto a string |
 | `incr` | `int`, `float`, `date` | add to a number (a missing value counts as `0`) |
 | `decr` | `int`, `float`, `date` | subtract from a number (a missing value counts as `0`) |
 | `remove` | `array` | take elements out: `{ v }` removes every element equal to `v` (arrays of primitives only), `{ i }` the element at index `i` (nothing past the end) |

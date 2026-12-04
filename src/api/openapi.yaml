@@ -1569,7 +1569,8 @@ components:
           description: |
             - `replace` sets the field.
             - `append` and `prepend` add an element to the end or the start of
-              an array, or text to the end or the start of a string.
+              an array, or text to the end or the start of a string. They don't
+              apply to a string field with an `enum`.
             - `incr` and `decr` add to or subtract from a number or a date. A
               field with no value counts as `0`.
             - `remove` takes elements out of an array. Each value is either

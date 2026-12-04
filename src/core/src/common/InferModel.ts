@@ -2,6 +2,7 @@
 // to the corresponding TypeScript object shape.
 
 export type InferFieldDef<D> =
+  D extends { type: 'string', enum: readonly (infer E)[] } ? E :
   D extends { type: 'string' }  ? string  :
   D extends { type: 'int' }     ? number  :
   D extends { type: 'float' }   ? number  :

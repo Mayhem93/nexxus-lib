@@ -15,6 +15,7 @@ const EPOCH_SECONDS = Date.parse('2020-01-01T00:00:00.000Z') / 1000;
 
 const SCHEMA: NexxusModelDef = {
   title:  { type: 'string' },
+  status: { type: 'string', enum: [ 'draft', 'published' ] },
   count:  { type: 'int' },
   ratio:  { type: 'float' },
   active: { type: 'boolean' },
@@ -276,6 +277,33 @@ describe('NexxusJsonPatch validate() — prepend', () => {
 
     expect(() => makePatch({ op: 'prepend', path: ['items'], value: [{}] }).validate(brokenSchema))
       .toThrow(/missing properties definition/);
+  });
+});
+
+describe('NexxusJsonPatch validate() — enum', () => {
+  it('replaces a string with a value its enum lists', () => {
+    const patch = makePatch({ path: [ 'status' ], value: [ 'published' ] });
+
+    patch.validate(SCHEMA);
+
+    expect(patch.get().value).toEqual([ 'published' ]);
+  });
+
+  it('refuses a value the enum does not list', () => {
+    const err = (() => {
+      try { makePatch({ path: [ 'status' ], value: [ 'archived' ] }).validate(SCHEMA); }
+      catch (e) { return e as Error; }
+    })();
+
+    expect(err?.name).toBe('InvalidJsonPatchException');
+    expect(err?.message).toBe('Expected one of "draft", "published" at path "status"');
+  });
+
+  it('refuses append and prepend on the field', () => {
+    for (const op of [ 'append', 'prepend' ] as const) {
+      expect(() => makePatch({ op, path: [ 'status' ], value: [ 'ed' ] }).validate(SCHEMA))
+        .toThrow(`Operation "${op}" not allowed at path "status": the field has an "enum"`);
+    }
   });
 });
 

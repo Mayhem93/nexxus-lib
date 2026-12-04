@@ -3,6 +3,7 @@ import type {
   NexxusModelDef,
   NexxusObjectFieldDef,
   NexxusArrayFieldDef,
+  NexxusStringFieldDef,
   PrimitiveFieldDef
 } from './ModelTypes';
 import { InvalidSchemaDataException } from '../lib/Exceptions';
@@ -108,7 +109,7 @@ export class NexxusSchemaValidator {
   public static validateValue(value: unknown, fieldDef: NexxusFieldDef, path: string): unknown {
     switch (fieldDef.type) {
       case 'string':
-        return NexxusSchemaValidator.validateString(value, path);
+        return NexxusSchemaValidator.validateString(value, fieldDef, path);
 
       case 'int':
         return NexxusSchemaValidator.validateInt(value, path);
@@ -133,9 +134,14 @@ export class NexxusSchemaValidator {
     }
   }
 
-  private static validateString(value: unknown, path: string): string {
+  /** A string, and one of the field's `enum` values when it has an `enum`. */
+  private static validateString(value: unknown, fieldDef: NexxusStringFieldDef, path: string): string {
     if (typeof value !== 'string') {
       throw new InvalidSchemaDataException(`Expected string at path "${path}", got ${typeof value}`);
+    }
+
+    if (fieldDef.enum && !fieldDef.enum.includes(value)) {
+      throw new InvalidSchemaDataException(`Expected one of "${fieldDef.enum.join('", "')}" at path "${path}"`);
     }
 
     return value;

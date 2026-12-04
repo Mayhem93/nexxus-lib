@@ -47,6 +47,42 @@ describe('NexxusSchemaValidator.validateValue — primitives', () => {
   });
 });
 
+describe('NexxusSchemaValidator — enum', () => {
+  const STATUS: NexxusFieldDef = { type: 'string', enum: [ 'draft', 'published' ] };
+
+  it('accepts a string the field\'s enum lists', () => {
+    expect(validateValue('published', STATUS, 'status')).toBe('published');
+  });
+
+  it('rejects a string the enum does not list, naming the values it does', () => {
+    expect(() => validateValue('archived', STATUS, 'status'))
+      .toThrow('Expected one of "draft", "published" at path "status"');
+  });
+
+  it('still rejects a non-string first', () => {
+    expect(() => validateValue(5, STATUS, 'status')).toThrow(/Expected string at path "status"/);
+  });
+
+  it('applies inside objects, and to the objects of an array', () => {
+    const schema: NexxusModelDef = {
+      meta:  { type: 'object', properties: { status: STATUS } },
+      steps: { type: 'array', arrayType: 'object', properties: { status: STATUS } },
+    };
+
+    expect(validateAgainstSchema({ meta: { status: 'draft' }, steps: [ { status: 'published' } ] }, schema))
+      .toEqual({ meta: { status: 'draft' }, steps: [ { status: 'published' } ] });
+    expect(() => validateAgainstSchema({ meta: { status: 'gone' } }, schema))
+      .toThrow('Expected one of "draft", "published" at path "meta.status"');
+    expect(() => validateAgainstSchema({ steps: [ { status: 'draft' }, { status: 'gone' } ] }, schema))
+      .toThrow('Expected one of "draft", "published" at path "steps[1].status"');
+  });
+
+  it('keeps null on a nullable field with an enum', () => {
+    expect(validateAgainstSchema({ status: null }, { status: { type: 'string', nullable: true, enum: [ 'draft' ] } }))
+      .toEqual({ status: null });
+  });
+});
+
 describe('NexxusSchemaValidator.validateValue — date normalization', () => {
   const date: NexxusFieldDef = { type: 'date' };
 

@@ -14,10 +14,26 @@ interface BaseFieldDef {
   acl?: boolean;
 }
 
-export interface PrimitiveFieldDef extends BaseFieldDef {
+interface BasePrimitiveFieldDef extends BaseFieldDef {
   type: NexxusModelPrimitiveType;
   filterable?: boolean; // Whether the field can be used in filter queries; default is undefined or false
 }
+
+export interface NexxusStringFieldDef extends BasePrimitiveFieldDef {
+  type: 'string';
+  /** The only values the field can hold. Absent, it holds any string. */
+  enum?: readonly string[];
+}
+
+export interface NexxusNonStringPrimitiveFieldDef extends BasePrimitiveFieldDef {
+  type: Exclude<NexxusModelPrimitiveType, 'string'>;
+}
+
+/**
+ * A field holding one primitive value. Only a string field has an `enum`, so
+ * reading it takes a check that `type` is `'string'`.
+ */
+export type PrimitiveFieldDef = NexxusStringFieldDef | NexxusNonStringPrimitiveFieldDef;
 
 export interface NexxusArrayFieldDef extends BaseFieldDef {
   type: 'array';

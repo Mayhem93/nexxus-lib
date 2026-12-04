@@ -201,6 +201,7 @@ These live on each application's document (see [`nexxus-core-lib`](../core/READM
 - A request takes at most `app.maxBatchSize` items, 20 unless set. For `PUT /model`, it's the patches of all its items that count.
 - A request is checked whole before anything is queued. The first item found wrong refuses it, with the status it would get on its own and its place at the start of the message: `items[2]: …`, or `items[2].patches[0]: …` for a patch.
 - These are answered `400 InvalidParametersException` too: no `items`, the same `id` twice, or transient and stored models in one create.
+- A string field with an `enum` only takes the values the `enum` lists. Any other value, or an `append` or `prepend` on the field, gets `400 InvalidParametersException`.
 - A request is answered `202` with a `requestId`, and queued as one message. Each item then succeeds or fails on its own. The connection named in `nxx-connection-id` is told which, by their places in `items`: see the [websockets protocol](../worker/README.md#server--client).
 - `PUT /user` takes `patches`, applied in order as one write. It takes at most `app.maxBatchSize` of them, and an error names the patch: `patches[1]: …`.
 

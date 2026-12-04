@@ -243,6 +243,8 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
           );
         }
       }
+
+      NexxusApplication.assertEnums(modelDef.fields, `Application schema: model "${modelName}"`);
     }
 
     if (data.description !== undefined && typeof data.description !== 'string') {
@@ -356,6 +358,8 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
             + `the "${NEXXUS_USER_DETAIL_RESERVED_PREFIX}" prefix is reserved by Nexxus`
           );
         }
+
+        NexxusApplication.assertEnums(detailSchema ?? {}, `Application "auth.userDetailSchema.${userType}"`);
       }
 
       if (data.auth.userTypes !== undefined && typeof data.auth.userTypes !== 'object') {
@@ -464,6 +468,38 @@ export class NexxusApplication extends NexxusBuiltinModel<INexxusApplication> {
         `Application "auth.userTypes.${userType}.public" names field(s) "${undeclared.join('", "')}" `
         + `that "auth.userDetailSchema.${userType}" doesn't declare`
       );
+    }
+  }
+
+  /**
+   * Throws unless each `enum` among `fields`, at any depth, is on a string field
+   * and is a non-empty array of strings. `owner` starts the message: what the
+   * fields belong to. An `enum` of `null` counts as none.
+   */
+  private static assertEnums(fields: Record<string, NexxusFieldDef>, owner: string, prefix: string = ''): void {
+    for (const [ name, def ] of Object.entries(fields)) {
+      if (!def || typeof def !== 'object') {
+        continue;
+      }
+
+      const path = `${prefix}${name}`;
+      // Read loosely: this checks runtime config, whose shape the types can't promise.
+      const { type, enum: values, properties } = def as { type?: unknown, enum?: unknown, properties?: unknown };
+
+      if (values !== undefined && values !== null) {
+        if (type !== 'string') {
+          throw new Error(`${owner} field "${path}" has an "enum", which only a string field can have`);
+        }
+
+        if (!Array.isArray(values) || values.length === 0 || values.some(value => typeof value !== 'string')) {
+          throw new Error(`${owner} field "${path}" has an "enum" that isn't a non-empty array of strings`);
+        }
+      }
+
+      // An object's fields, or the fields of an array's object elements.
+      if (properties && typeof properties === 'object') {
+        NexxusApplication.assertEnums(properties as Record<string, NexxusFieldDef>, owner, `${path}.`);
+      }
     }
   }
 

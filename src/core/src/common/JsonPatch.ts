@@ -111,6 +111,11 @@ export class NexxusJsonPatch {
         }
 
         if (fieldDef.type === 'string') {
+          // The result wouldn't be one of the values the `enum` lists.
+          if (fieldDef.enum) {
+            throw new InvalidJsonPatchException(`Operation "append" not allowed at path "${path}": the field has an "enum"`);
+          }
+
           if (typeof value !== 'string') {
             throw new InvalidJsonPatchException(`Value for append at path "${path}" must be a string`);
           }
@@ -151,6 +156,11 @@ export class NexxusJsonPatch {
         }
 
         if (fieldDef.type === 'string') {
+          // The result wouldn't be one of the values the `enum` lists.
+          if (fieldDef.enum) {
+            throw new InvalidJsonPatchException(`Operation "prepend" not allowed at path "${path}": the field has an "enum"`);
+          }
+
           if (typeof value !== 'string') {
             throw new InvalidJsonPatchException(`Value for prepend at path "${path}" must be a string`);
           }

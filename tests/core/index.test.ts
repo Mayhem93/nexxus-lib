@@ -7,6 +7,7 @@
  */
 import './Exceptions';
 import './AclStatement';
+import './ModelTypes';
 import './BuiltinSchemas';
 import './SchemaValidator';
 import './BaseModel';

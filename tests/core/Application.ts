@@ -278,6 +278,67 @@ describe('NexxusApplication user types — public details', () => {
   });
 });
 
+describe('NexxusApplication schema — enum', () => {
+  const withFields = (fields: Record<string, unknown>): INexxusApplication => makeData({ schema: { posts: { fields } } });
+  const ONLY_STRINGS = 'has an "enum", which only a string field can have';
+  const NOT_A_LIST = 'has an "enum" that isn\'t a non-empty array of strings';
+
+  it('takes an enum on a string field, at any depth', () => {
+    expect(() => new NexxusApplication(withFields({
+      status: { type: 'string', enum: [ 'draft', 'published' ] },
+      meta:   { type: 'object', properties: { tone: { type: 'string', enum: [ 'calm' ] } } },
+      steps:  { type: 'array', arrayType: 'object', properties: { kind: { type: 'string', enum: [ 'a', 'b' ] } } },
+    }))).not.toThrow();
+  });
+
+  it('treats an enum of null as none', () => {
+    expect(() => new NexxusApplication(withFields({ count: { type: 'int', enum: null } }))).not.toThrow();
+  });
+
+  it('refuses an enum on any other kind of field, naming the field', () => {
+    const fields = {
+      count:  { type: 'int' },
+      ratio:  { type: 'float' },
+      active: { type: 'boolean' },
+      when:   { type: 'date' },
+      tags:   { type: 'array', arrayType: 'string' },
+      meta:   { type: 'object', properties: {} },
+    };
+
+    for (const [ name, def ] of Object.entries(fields)) {
+      expect(() => new NexxusApplication(withFields({ [name]: { ...def, enum: [ 'a' ] } })))
+        .toThrow(`Application schema: model "posts" field "${name}" ${ONLY_STRINGS}`);
+    }
+  });
+
+  it('finds one inside objects, and inside the objects of an array', () => {
+    expect(() => new NexxusApplication(withFields({
+      meta: { type: 'object', properties: { inner: { type: 'object', properties: { level: { type: 'int', enum: [ '1' ] } } } } },
+    }))).toThrow(`Application schema: model "posts" field "meta.inner.level" ${ONLY_STRINGS}`);
+
+    expect(() => new NexxusApplication(withFields({
+      steps: { type: 'array', arrayType: 'object', properties: { done: { type: 'boolean', enum: [ 'yes' ] } } },
+    }))).toThrow(`Application schema: model "posts" field "steps.done" ${ONLY_STRINGS}`);
+  });
+
+  it('refuses an enum that is not a non-empty array of strings', () => {
+    for (const bad of [ 'draft', [], [ 'draft', 5 ], { draft: true } ]) {
+      expect(() => new NexxusApplication(withFields({ status: { type: 'string', enum: bad } })))
+        .toThrow(`Application schema: model "posts" field "status" ${NOT_A_LIST}`);
+    }
+  });
+
+  it('checks the user detail schemas the same way', () => {
+    const withTier = (tier: Record<string, unknown>): INexxusApplication => withAuth({ userDetailSchema: { default: { tier } } });
+
+    expect(() => new NexxusApplication(withTier({ type: 'string', enum: [ 'gold', 'silver' ] }))).not.toThrow();
+    expect(() => new NexxusApplication(withTier({ type: 'int', enum: [ 'gold' ] })))
+      .toThrow(`Application "auth.userDetailSchema.default" field "tier" ${ONLY_STRINGS}`);
+    expect(() => new NexxusApplication(withTier({ type: 'string', enum: [] })))
+      .toThrow(`Application "auth.userDetailSchema.default" field "tier" ${NOT_A_LIST}`);
+  });
+});
+
 describe('NexxusApplication connections', () => {
   it('lets a device hold 20 connections at once by default, auth or not', () => {
     for (const data of [ makeData(), withAuth() ]) {

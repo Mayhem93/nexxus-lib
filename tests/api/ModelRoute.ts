@@ -202,6 +202,19 @@ describe('POST /model — create', () => {
     expect(mqState.published).toHaveLength(0);
   });
 
+  it('rejects a string its field\'s enum does not list, naming the item', async () => {
+    await serve(makeApp({ schema: { runs: { fields: { status: { type: 'string', required: false, enum: [ 'open', 'closed' ] } } } } }));
+
+    const res = await create([ { type: 'runs', status: 'open' }, { type: 'runs', status: 'lost' } ]);
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: 'InvalidParametersException',
+      message: 'items[1]: Invalid model data: Expected one of "open", "closed" at path "status"',
+    });
+    expect(mqState.published).toHaveLength(0);
+  });
+
   /**
    * Nexxus sets its own fields on a new record — the id, the timestamps, the
    * version, the application and the owner — so an item naming any of them is
