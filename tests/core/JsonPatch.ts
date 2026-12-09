@@ -24,7 +24,8 @@ const SCHEMA: NexxusModelDef = {
   scores: { type: 'array', arrayType: 'int' },
   days:   { type: 'array', arrayType: 'date' },
   items:  { type: 'array', arrayType: 'object', properties: { name: { type: 'string', required: true } } },
-  meta:   { type: 'object', properties: { region: { type: 'string' }, level: { type: 'int' } } },
+  meta:   { type: 'object', properties: { region: { type: 'string' }, level: { type: 'int' }, zone: { type: 'string', nullable: true } } },
+  note:   { type: 'string', nullable: true },
 };
 
 /** Build a patch constructor payload with sensible defaults + per-test overrides. */
@@ -194,6 +195,42 @@ describe('NexxusJsonPatch validate() — value normalization', () => {
     patch.validate(SCHEMA);
 
     expect(patch.get().value[0]).toBe(1577836800000);
+  });
+});
+
+describe('NexxusJsonPatch validate() — null', () => {
+  it('replaces a nullable field with null, as a create may leave it', () => {
+    const patch = makePatch({ path: ['note'], value: [null] });
+
+    patch.validate(SCHEMA);
+
+    expect(patch.get().value).toEqual([null]);
+    expect(patch.get().metadata.pathFieldTypes).toEqual(['string']);
+  });
+
+  it('replaces a nullable nested field with null', () => {
+    const patch = makePatch({ path: ['meta.zone'], value: [null] });
+
+    patch.validate(SCHEMA);
+
+    expect(patch.get().value).toEqual([null]);
+  });
+
+  it('still refuses null on a field that is not nullable', () => {
+    expect(() => makePatch({ path: ['title'], value: [null] }).validate(SCHEMA))
+      .toThrow(/Expected string at path "title", got object/);
+    expect(() => makePatch({ path: ['meta.region'], value: [null] }).validate(SCHEMA))
+      .toThrow(/Expected string/);
+  });
+
+  it('validates any other value on a nullable field as usual', () => {
+    expect(() => makePatch({ path: ['note'], value: [5] }).validate(SCHEMA)).toThrow(/Expected string/);
+
+    const patch = makePatch({ path: ['note'], value: ['back'] });
+
+    patch.validate(SCHEMA);
+
+    expect(patch.get().value).toEqual(['back']);
   });
 });
 

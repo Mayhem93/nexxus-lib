@@ -71,33 +71,29 @@ interface UserProfileRequest extends NexxusApiRequest {
 }
 
 export default class UserRoute extends NexxusApiBaseRoute {
-  /**
-   * `username` included: OAuth strategies find an account by its username (the
-   * provider's email), so renaming one would cut it off from its provider — and
-   * a rename couldn't be checked against the usernames already taken.
-   */
-  private static readonly forbiddenUpdatePaths = ['username', 'userType', 'authProviders', 'devices', 'createdAt', 'updatedAt'];
-
   /** What an update has its write return, to answer with the account as stored after it. */
   private static readonly ACCOUNT_FIELDS: ReadonlySet<string> = new Set([ 'username', 'userType', 'authProviders', 'details', 'appId' ]);
 
   /**
-   * Whether a patch path targets something the user may not write.
+   * Whether a user may patch `path` on their own account: their `password`, or
+   * a field inside their `details`. The rest of the account is set by Nexxus
+   * and by sign-in.
    *
-   * Beyond the exact list above, anything under a reserved `details.$…` key is
-   * off limits: those subtrees are written by auth strategies at login, and a
-   * client that could edit `details.$auth_google.id` could repoint its account
-   * at another person's provider identity. Prefix-matched rather than
-   * enumerated so a strategy added later is covered without touching this.
+   * Not `details` whole, and nothing under a reserved `details.$…` key: those
+   * subtrees are written by auth strategies at login, and a client that could
+   * write `details.$auth_google.id` could repoint its account at another
+   * person's provider identity. Replacing `details` whole would rewrite or drop
+   * them. Prefix-matched rather than enumerated so a strategy added later is
+   * covered without touching this.
    */
-  private static isForbiddenUpdatePath(path: string): boolean {
-    if (UserRoute.forbiddenUpdatePaths.includes(path)) {
+  private static isWritablePath(path: string): boolean {
+    if (path === 'password') {
       return true;
     }
 
     const [ root, detailField ] = path.split('.');
 
-    return root === 'details' && detailField !== undefined && isReservedUserDetailField(detailField);
+    return root === 'details' && detailField !== undefined && !isReservedUserDetailField(detailField);
   }
 
   constructor(appRouter: Router) {
@@ -327,7 +323,7 @@ export default class UserRoute extends NexxusApiBaseRoute {
       throw new InvalidParametersException('Invalid or missing patch data');
     }
 
-    const invalidPaths = path.filter(entry => UserRoute.isForbiddenUpdatePath(entry));
+    const invalidPaths = path.filter(entry => !UserRoute.isWritablePath(entry));
 
     if (invalidPaths.length > 0) {
       throw new InvalidParametersException(`Invalid patch paths: "${invalidPaths.join(', ')}" cannot be updated`);

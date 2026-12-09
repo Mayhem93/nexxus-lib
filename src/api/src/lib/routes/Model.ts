@@ -454,6 +454,18 @@ export default class ModelRoute extends NexxusApiBaseRoute {
     metadata: NexxusJsonPatchMetadata,
     patch: Record<string, unknown>
   ): NexxusJsonPatchOperation {
+    // A client can't patch a field Nexxus sets. Checked here rather than in
+    // NexxusJsonPatch, which Nexxus's own patches go through too (`updatedAt`).
+    // Only a path's top-level field counts: a model's nested fields may reuse
+    // these names.
+    const managedPaths = Array.isArray(patch.path)
+      ? patch.path.filter((path): path is string => typeof path === 'string' && NEXXUS_RESERVED_FIELD_NAMES.has(path.split('.')[0]!))
+      : [];
+
+    if (managedPaths.length > 0) {
+      throw new InvalidParametersException(`Field(s) "${managedPaths.join('", "')}" are set by Nexxus and can't be patched`);
+    }
+
     // Constructed inside the `try`: the constructor rejects a malformed patch (an
     // unknown `op`, `path` and `value` of different lengths), and that is a 400.
     try {

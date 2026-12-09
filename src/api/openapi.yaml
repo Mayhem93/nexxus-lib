@@ -589,9 +589,9 @@ paths:
         Applies `patches` to the account the token names, in order, as one
         write. There is no user parameter.
 
-        Refused paths: `username`, `userType`, `authProviders`, `devices`,
-        `createdAt`, `updatedAt`, and anything under a `details.$…` key (see
-        `UserDetails`).
+        Patches can target `password` and the fields inside `details`, except
+        `details.$…` keys (see `UserDetails`). Any other path, `details` whole
+        included, is a `400`.
 
         Patching `password` hashes the value server-side and, on an account that
         had none, adds `local` to `authProviders`. A password can only be set
@@ -880,6 +880,9 @@ paths:
         The records can be of different model types.
 
         Accepted asynchronously. A `transient` model cannot be updated.
+
+        Patches can't target `id`, `createdAt`, `updatedAt`, `appId`, `userId`,
+        `type` or `version`: a patch on any of them is a `400`.
 
         A record the caller's role may not write is refused with `403` whether
         or not it exists. Otherwise a record that doesn't exist is accepted, and

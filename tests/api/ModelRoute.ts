@@ -381,6 +381,38 @@ describe('PUT /model — update', () => {
     expect(mqState.published).toHaveLength(0);
   });
 
+  it.each([ 'id', 'createdAt', 'updatedAt', 'appId', 'userId', 'type', 'version' ])(
+    'rejects a patch on "%s", which Nexxus sets, naming the patch', async field => {
+      await serve(makeAuthApp({ schema: SCHEMA }));
+
+      const res = await update([ { id: 'm1', type: 'runs', patches: [ noteTo('x'), { op: 'replace', path: [ field ], value: [ 'v' ] } ] } ], as());
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        error: 'InvalidParametersException',
+        message: `items[0].patches[1]: Field(s) "${field}" are set by Nexxus and can't be patched`,
+      });
+      expect(mqState.published).toHaveLength(0);
+    });
+
+  it('names each field Nexxus sets in a patch, on an application without authentication too', async () => {
+    await serve(makeApp({ schema: SCHEMA }));
+
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ { op: 'replace', path: [ 'note', 'updatedAt', 'userId' ], value: [ 'x', 1, 'u2' ] } ] } ]);
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('items[0].patches[0]: Field(s) "updatedAt", "userId" are set by Nexxus and can\'t be patched');
+    expect(mqState.published).toHaveLength(0);
+  });
+
+  it('patches a nested field named like one Nexxus sets', async () => {
+    await serve(makeApp({ schema: { runs: { fields: { meta: { type: 'object', required: false, properties: { userId: { type: 'string', required: false } } } } } } }));
+
+    const res = await update([ { id: 'm1', type: 'runs', patches: [ { op: 'replace', path: [ 'meta.userId' ], value: [ 'someone' ] } ] } ]);
+
+    expect(res.status).toBe(202);
+  });
+
   it('400s a patch it cannot construct', async () => {
     await serve(makeApp({ schema: SCHEMA }));
 

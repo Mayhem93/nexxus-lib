@@ -5,7 +5,8 @@ import { type NextFunction, type Response } from 'express';
 export default (req: NexxusApiRequest, res: Response, next: NextFunction) => {
   const startTime = Date.now();
 
-  res.on('finish', () => {
+  if (req.method !== 'OPTIONS') {
+    res.on('finish', () => {
     const duration = Date.now() - startTime;
 
     NexxusApi.logger.info(
@@ -19,7 +20,8 @@ export default (req: NexxusApiRequest, res: Response, next: NextFunction) => {
       },
       'NxxApi'
     );
-  });
+    });
+  }
 
   next();
 };

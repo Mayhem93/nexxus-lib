@@ -562,7 +562,12 @@ describe('PUT /user', () => {
     expect(dbState.updateCalls).toHaveLength(0);
   });
 
-  it.each([ 'username', 'userType', 'authProviders', 'devices', 'createdAt', 'updatedAt' ])(
+  /**
+   * A user patches `password` and fields inside `details`, nothing else.
+   * `details` whole is refused too: replacing it would rewrite or drop the
+   * auth-owned `$auth_*` subtrees.
+   */
+  it.each([ 'username', 'userType', 'authProviders', 'devices', 'createdAt', 'updatedAt', 'appId', 'id', 'type', 'version', 'details' ])(
     'refuses to patch %s', async (path) => {
       await serve(makeAuthApp());
 

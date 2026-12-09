@@ -79,8 +79,12 @@ export class NexxusJsonPatch {
   private static readonly OPERATION_RULES: Record<typeof JSON_OPS[number], OperationRule> = {
     replace: {
       allowedTypes: ['string', 'int', 'float', 'boolean', 'date', 'object', 'array'],
+      // A nullable field can be emptied, as `validateAgainstSchema` lets a create
+      // leave it null: null passes as it is. Any other value is validated as usual.
       validateValue: (value: any, fieldDef: NexxusFieldDef, path: string) =>
-        NexxusSchemaValidator.validateValue(value, fieldDef, path)
+        value === null && fieldDef.nullable === true
+          ? null
+          : NexxusSchemaValidator.validateValue(value, fieldDef, path)
     },
     append: {
       allowedTypes: ['array', 'string'],
