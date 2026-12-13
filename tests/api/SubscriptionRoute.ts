@@ -298,6 +298,22 @@ describe('POST /subscription', () => {
     expect(unrestricted.body.data.channel).not.toBe(plain.body.data.channel);
   });
 
+  /**
+   * A client filtering on its own row condition, as a driver's app filtering on
+   * its own driver id does, doesn't get the condition twice: it shares the
+   * channel of a subscription that sends no filter.
+   */
+  it('gives a filter on the row condition alone the channel of no filter', async () => {
+    await serve(aclApp(ALLOW_OWN));
+    await connectedDevice('d1', 'u1', [ 'c1', 'c2' ]);
+
+    const filtered = await subscribe({ model: 'runs', filter: { userId: 'u1' } }, as(USER));
+    const unfiltered = await subscribe({ model: 'runs' }, as(USER, 'd1', 'c2'));
+
+    expect(filtered.status).toBe(200);
+    expect(filtered.body.data.channel).toBe(unfiltered.body.data.channel);
+  });
+
   it('narrows the first page by the row constraint too', async () => {
     await serve(aclApp(ALLOW_OWN));
     await connectedDevice('d1', 'u1');

@@ -32,9 +32,10 @@ export class NexxusModelFieldCache {
   }
 
   /**
-   * Persist the held fields into the HASH and (re)arm the TTL. `HSET` merges,
-   * so this doubles as a write-through for a subset of fields — pass only the
-   * fields that changed and the rest of the entry is left intact.
+   * Persist the held fields into the HASH and (re)arm the TTL. `HSET` merges
+   * into an existing entry, but on an expired one it creates an entry holding
+   * only these fields, and readers take any entry as the object's whole
+   * projection. So pass all of it, not just the fields that changed.
    */
   public async save(): Promise<void> {
     const entries = Object.entries(this.fields);

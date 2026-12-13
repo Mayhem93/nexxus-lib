@@ -327,13 +327,23 @@ describe('NexxusWriterWorker model_updated', () => {
     expect(mqState.published).toEqual([ requestFailed('invalid', 'Path "nope" does not exist in model "runs"') ]);
   });
 
-  it('write-throughs only the ACL fields the patches actually touched', async () => {
+  /**
+   * The API reads a cache entry as the record's whole projection. An update to
+   * a record whose entry had expired used to recreate it with only the fields
+   * it changed, and a row condition on any other field then denied updates and
+   * deletes of the record.
+   */
+  it('caches the record\'s whole projection, as read back, when the patches touch an ACL field', async () => {
     loadApp({ acl: true });
-    dbState.updateResult = [{ id: 'r1', owner: 'u2', count: 3 }];
+    dbState.updateResult = [{ id: 'r1', createdAt: 100, userId: 'u1', owner: 'u2', count: 3, title: 'new title' }];
+
+    // No entry for r1, as after its TTL ran out.
+    expect(cacheEntry('r1')).toBeUndefined();
 
     await writer().processMessage(updated([ { op: 'replace', path: [ 'owner' ], value: [ 'u2' ] } ]));
 
-    expect(cachedFields('r1')).toEqual({ owner: 'u2' }); // count is filterable, not acl
+    // count is filterable, not acl; title is neither.
+    expect(cachedFields('r1')).toEqual({ id: 'r1', createdAt: 100, userId: 'u1', owner: 'u2' });
   });
 
   it('skips the cache when the patches touch no ACL field', async () => {

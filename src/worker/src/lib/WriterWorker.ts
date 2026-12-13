@@ -93,6 +93,9 @@ export class NexxusWriterWorker extends NexxusBaseWorker<
    */
   private static readonly OWNER_FIELDS: ReadonlySet<string> = new Set([ 'userId' ]);
 
+  /** The built-in fields the field cache holds for every record, besides its model's `acl: true` fields. */
+  private static readonly CACHED_BUILTINS: ReadonlyArray<string> = [ 'id', 'createdAt', 'userId' ];
+
   /** What a client is told about a request whose retries ran out. */
   private static readonly RETRIES_EXHAUSTED_MESSAGE = 'An unexpected error occurred while carrying out the request.';
 
@@ -345,9 +348,25 @@ export class NexxusWriterWorker extends NexxusBaseWorker<
   }
 
   /**
-   * A record is created: it's passed on as stored, and its ACL fields are
-   * mirrored into the Redis field cache — the always-cached builtins
-   * (id/userId/createdAt) plus any schema fields flagged `acl: true`.
+   * What the field cache holds for a record: the built-in fields above and its
+   * model's `acl: true` fields, those the record has. The API reads an entry as
+   * all of this, so every write puts all of it.
+   */
+  private static cacheProjection(app: NexxusApplication, type: string, data: Partial<INexxusAppModel>): Record<string, unknown> {
+    const projection: Record<string, unknown> = {};
+
+    for (const field of [ ...NexxusWriterWorker.CACHED_BUILTINS, ...app.getAclFields(type) ]) {
+      if (data[field] !== undefined) {
+        projection[field] = data[field];
+      }
+    }
+
+    return projection;
+  }
+
+  /**
+   * A record is created: it's passed on as stored, and its cache projection is
+   * written to the Redis field cache.
    */
   private async created(
     app: NexxusApplication,
@@ -361,24 +380,9 @@ export class NexxusWriterWorker extends NexxusBaseWorker<
       return;
     }
 
-    const cacheFields: Record<string, unknown> = {
-      id: data.id,
-      createdAt: data.createdAt,
-    };
-
-    if (data.userId !== undefined) {
-      cacheFields.userId = data.userId;
-    }
-
-    for (const field of app.getAclFields(data.type)) {
-      if (data[field] !== undefined) {
-        cacheFields[field] = data[field];
-      }
-    }
-
     // Best-effort — the DB write already succeeded.
     await this.safeFieldCacheOp(
-      () => new NexxusModelFieldCache(data.id as string, cacheFields).save(),
+      () => new NexxusModelFieldCache(data.id as string, NexxusWriterWorker.cacheProjection(app, data.type, data)).save(),
       `create cache for "${data.id}"`
     );
   }
@@ -483,8 +487,8 @@ export class NexxusWriterWorker extends NexxusBaseWorker<
 
   /**
    * A record is updated: it's passed on with its patches and what was read
-   * back, and the ACL fields its patches touched are written through to the
-   * field cache.
+   * back. When its patches touched an ACL field, its whole cache projection is
+   * written to the field cache, from what was read back.
    */
   private async updated(
     app: NexxusApplication,
@@ -501,21 +505,15 @@ export class NexxusWriterWorker extends NexxusBaseWorker<
       NexxusWriterWorker.loggerLabel
     );
 
-    // A partial entry (e.g. after a TTL expiry) is fine — the read path
-    // backfills missing builtins from the DB on the next cache miss.
+    // The whole projection, not just the fields that changed: a write to an
+    // entry that expired creates it anew, and the API reads any entry as
+    // complete. What was read back holds all of it.
     if (app.isAclEnabled()) {
       const touched = new Set(patches.flatMap(patch => patch.get().path.map(p => p.split('.')[0])));
-      const changed: Record<string, unknown> = {};
 
-      for (const field of app.getAclFields(record.type)) {
-        if (touched.has(field) && updated[field] !== undefined) {
-          changed[field] = updated[field];
-        }
-      }
-
-      if (Object.keys(changed).length > 0) {
+      if ([ ...app.getAclFields(record.type) ].some(field => touched.has(field))) {
         await this.safeFieldCacheOp(
-          () => new NexxusModelFieldCache(record.id, changed).save(),
+          () => new NexxusModelFieldCache(record.id, NexxusWriterWorker.cacheProjection(app, record.type, updated)).save(),
           `update cache for "${record.id}"`
         );
       }

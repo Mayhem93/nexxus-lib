@@ -247,6 +247,31 @@ describe('NexxusApiAcl.loadObjectsAttributes', () => {
   });
 });
 
+describe('NexxusApiAcl.withConstraint', () => {
+  it('is the constraint alone without a filter', () => {
+    expect(NexxusApiAcl.withConstraint(undefined, { userId: 'u1' })).toEqual({ userId: 'u1' });
+    expect(NexxusApiAcl.withConstraint({}, { userId: 'u1' })).toEqual({ userId: 'u1' });
+  });
+
+  it('ANDs a filter with the constraint', () => {
+    expect(NexxusApiAcl.withConstraint({ note: 'hi' }, { userId: 'u1' })).toEqual({ $and: [ { note: 'hi' }, { userId: 'u1' } ] });
+  });
+
+  it('leaves out the constraint\'s clauses the filter has at its top level, whatever their key order', () => {
+    expect(NexxusApiAcl.withConstraint({ userId: 'u1' }, { userId: 'u1' })).toEqual({ userId: 'u1' });
+    expect(NexxusApiAcl.withConstraint(
+      { $and: [ { note: 'hi' }, { distance: { gt: 1, lt: 9 } } ] },
+      { $and: [ { distance: { lt: 9, gt: 1 } }, { userId: 'u1' } ] },
+    )).toEqual({ $and: [ { note: 'hi' }, { distance: { gt: 1, lt: 9 } }, { userId: 'u1' } ] });
+  });
+
+  it('keeps a constraint clause the filter has only inside an $or', () => {
+    const filter = { $or: [ { userId: 'u1' }, { userId: 'u2' } ] };
+
+    expect(NexxusApiAcl.withConstraint(filter, { userId: 'u1' })).toEqual({ $and: [ filter, { userId: 'u1' } ] });
+  });
+});
+
 describe('NexxusApiAcl.subscriptionFilter', () => {
   beforeEach(() => { installApiStatics(); });
 
@@ -278,6 +303,15 @@ describe('NexxusApiAcl.subscriptionFilter', () => {
 
     expect(filter.test({ userId: 'u1' })).toBe(true);
     expect(filter.test({ userId: 'u2' })).toBe(false);
+  });
+
+  it('carries a clause the client filter already has once', () => {
+    // A client filtering on its own row condition gets the filter, and so the
+    // channel, of one that sends no filter.
+    const app = aclApp(ALLOW_OWN);
+
+    expect(NexxusApiAcl.subscriptionFilter(app, 'runs', { userId: 'u1' }, { userId: 'u1' }).getNormalizedQuery())
+      .toEqual({ userId: 'u1' });
   });
 
   it('derives the same filter from the same inputs', () => {

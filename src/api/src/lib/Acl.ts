@@ -122,12 +122,51 @@ export class NexxusApiAcl {
   }
 
   /**
+   * `filter` AND `constraint`, so `filter` can narrow the rows the constraint
+   * allows and never widen them. The constraint's clauses that `filter` already
+   * has at its top level are left out: a client filtering on its own row
+   * condition doesn't carry it twice, and a filter left with one clause is that
+   * clause rather than an `$and` of one. Clauses compare equal whatever their
+   * key order.
+   */
+  public static withConstraint(
+    filter: NexxusFilterQueryType | undefined,
+    constraint: NexxusFilterQueryType,
+  ): NexxusFilterQueryType {
+    if (filter === undefined || Object.keys(filter).length === 0) {
+      return constraint;
+    }
+
+    const clauses = NexxusApiAcl.topLevelClauses(filter);
+    const present = new Set(clauses.map(clause => NexxusApiAcl.canonical(clause)));
+    const added = NexxusApiAcl.topLevelClauses(constraint).filter(clause => !present.has(NexxusApiAcl.canonical(clause)));
+    const all = [ ...clauses, ...added ];
+
+    return all.length === 1 ? all[0]! : { $and: all };
+  }
+
+  /** The clauses a filter ANDs at its top level: the items of an `$and` that is the whole filter, or else the filter. */
+  private static topLevelClauses(filter: NexxusFilterQueryType): NexxusFilterQueryType[] {
+    const and = (filter as { $and?: unknown }).$and;
+
+    return Object.keys(filter).length === 1 && Array.isArray(and) ? and as NexxusFilterQueryType[] : [ filter ];
+  }
+
+  /** A clause as JSON, its object keys sorted at every depth, so clauses written in different key orders compare equal. */
+  private static canonical(clause: NexxusFilterQueryType): string {
+    return JSON.stringify(clause, (_key, value: unknown) =>
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([ a ], [ b ]) => (a < b ? -1 : 1)))
+        : value);
+  }
+
+  /**
    * Build the effective subscription filter = the client's filter AND the ACL
-   * row constraint. Folding the constraint into the stored subscription is what
-   * keeps the transport manager ACL-agnostic (Path 1): it just matches this
-   * filter and never sees rows the principal may not read. Both subscribe and
-   * unsubscribe call this with the same inputs so they derive the same channel
-   * key.
+   * row constraint, through `withConstraint`. Folding the constraint into the
+   * stored subscription is what keeps the transport manager ACL-agnostic
+   * (Path 1): it just matches this filter and never sees rows the principal may
+   * not read. Both subscribe and unsubscribe call this with the same inputs so
+   * they derive the same channel key.
    *
    * NOTE (perf): for the common `userId == $nxx:userId` case this produces a
    * per-user filter rather than riding the existing userId subscription scope,
@@ -140,11 +179,7 @@ export class NexxusApiAcl {
     clientFilter: NexxusFilterQueryType | undefined,
     aclConstraint: NexxusFilterQueryType,
   ): NexxusFilterQuery {
-    const combined: NexxusFilterQueryType = clientFilter
-      ? { $and: [ clientFilter, aclConstraint ] }
-      : aclConstraint;
-
-    return new NexxusFilterQuery(combined, app.getAppModelSchema(model));
+    return new NexxusFilterQuery(NexxusApiAcl.withConstraint(clientFilter, aclConstraint), app.getAppModelSchema(model));
   }
 
   private static logAndDeny(req: NexxusApiRequest, action: NexxusAclAction, model: string, reason: string): never {

@@ -6,6 +6,7 @@ import {
 } from '@mayhem93/nexxus-core-lib';
 
 import { NexxusApi, type NexxusApiRequest } from './Api';
+import { NexxusApiAcl } from './Acl';
 import {
   InvalidParametersException,
   ModelNotFoundException,
@@ -132,12 +133,10 @@ export class NexxusApiModelParams {
       ...(userId && { userId }),
     };
 
-    // AND the ACL row constraint (if any) with the caller's filter. Kept as a
-    // conjunction so the client's filter can never widen the row scope the ACL
-    // grants — only narrow it further.
-    const hasBase = Object.keys(baseInput).length > 0;
+    // AND the ACL row constraint (if any) with the caller's filter, so the
+    // client's filter can never widen the row scope the ACL grants.
     const dbFilterInput: NexxusFilterQueryType = aclConstraint
-      ? (hasBase ? { $and: [ baseInput, aclConstraint ] } : aclConstraint)
+      ? NexxusApiAcl.withConstraint(baseInput, aclConstraint)
       : baseInput;
 
     return NexxusApiModelParams.buildFilter(dbFilterInput, app, model);

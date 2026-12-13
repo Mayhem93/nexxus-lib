@@ -207,6 +207,13 @@ describe('NexxusApiModelParams.toDatabaseFilter', () => {
       expect(out.test({ note: 'bye', userId: 'someone-else' })).toBe(false);
     });
 
+    it('carries a clause the caller filter already has once', () => {
+      const validated = validate({ filter: { userId: 'owner' } });
+      const out = NexxusApiModelParams.toDatabaseFilter(validated, { userId: 'owner' }, { userId: 'owner' })!;
+
+      expect(out.getNormalizedQuery()).toEqual({ userId: 'owner' });
+    });
+
     it('ANDs the constraint with a folded id too', () => {
       const out = NexxusApiModelParams.toDatabaseFilter(validate({ id: 'm1' }), undefined, { userId: 'owner' })!;
 
